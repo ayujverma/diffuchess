@@ -100,6 +100,7 @@ def test_model_forward_and_all_training_modes():
             mode=mode,
             lambda_schedule="linear",
             a0_weight=1.5,
+            move_weight=2.0,
             wdl_weight=0.2,
             proseco_weight=1.0,
             proseco_temp=1.0,

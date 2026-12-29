@@ -45,6 +45,8 @@ torchrun --standalone --nproc_per_node="$NGPUS" scripts/train.py \
   --ffn-dim 1408 \
   --batch-size 256 \
   --grad-accum 2 \
+  --move-weight 6.0 \
+  --a0-weight 12.0 \
   --in-memory \
   --bf16 \
   --compile \

@@ -91,6 +91,7 @@ def compute_batch_loss(
     mode: str,
     lambda_schedule: str,
     a0_weight: float,
+    move_weight: float,
     wdl_weight: float,
     proseco_weight: float,
     proseco_temp: float,
@@ -100,8 +101,10 @@ def compute_batch_loss(
     device = tokens.device
     fut_len = seq_len - STATE_LEN
 
-    # Optional extra weight on A_0 (index 0 of the future slice).
+    # Upweight move tokens (only ~2% of future positions) relative to board squares.
     pos_weights = torch.ones(fut_len, device=device, dtype=torch.float32)
+    if move_weight != 1.0:
+        pos_weights[::BLOCK_LEN] = move_weight
     if a0_weight != 1.0:
         pos_weights[0] = a0_weight
 
@@ -214,6 +217,7 @@ def run_validation(
                 mode=args.mode,
                 lambda_schedule=args.lambda_schedule,
                 a0_weight=args.a0_weight,
+                move_weight=args.move_weight,
                 wdl_weight=args.wdl_weight,
                 proseco_weight=args.proseco_weight,
                 proseco_temp=args.proseco_temp,
@@ -272,6 +276,7 @@ def parse_args() -> argparse.Namespace:
     # Loss & diffusion options
     p.add_argument("--lambda-schedule", choices=("uniform", "linear", "reciprocal"), default="linear")
     p.add_argument("--a0-weight", type=float, default=1.0, help="Relative weight on root move A_0")
+    p.add_argument("--move-weight", type=float, default=1.0, help="Relative weight on all move tokens A_0..A_{H-1}")
     p.add_argument("--wdl-weight", type=float, default=0.2, help="Aux WDL head loss weight (0 disables)")
     p.add_argument("--proseco-weight", type=float, default=1.0)
     p.add_argument("--proseco-temp", type=float, default=1.0)
@@ -437,6 +442,7 @@ def main() -> None:
                         mode=args.mode,
                         lambda_schedule=args.lambda_schedule,
                         a0_weight=args.a0_weight,
+                        move_weight=args.move_weight,
                         wdl_weight=args.wdl_weight,
                         proseco_weight=args.proseco_weight,
                         proseco_temp=args.proseco_temp,

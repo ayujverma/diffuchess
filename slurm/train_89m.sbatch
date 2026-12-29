@@ -49,6 +49,8 @@ torchrun --standalone --nproc_per_node="$NGPUS" scripts/train.py \
   --lr 2.5e-4 \
   --min-lr 2.5e-5 \
   --warmup-steps 1000 \
+  --move-weight 6.0 \
+  --a0-weight 12.0 \
   --in-memory \
   --bf16 \
   --compile \
