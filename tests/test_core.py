@@ -66,7 +66,7 @@ def test_state_roundtrip_with_castling_and_ep():
 
 
 def test_pack_and_unpack_canonicalized_black_to_move():
-    # Black to move with castling rights and en passant candidate setup.
+    # Black to move with castling rights (no en passant square).
     board = chess.Board("rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2")
     pv = ["b8c6", "f1b5", "a7a6", "b5a4"]
     packed, flipped = pack_trajectory(board, pv, n_plies=4, canonicalize=True)
@@ -314,3 +314,202 @@ def test_prepare_data_blocks_mirrored_and_later_val_puzzle_plies(tmp_path: Path)
     assert meta["eval_positions_total"] == 1
 
 
+def test_choose_tokens_greedy_confidence_unscaled():
+    from diffuchess.sampler import _choose_tokens
+
+    logits = torch.tensor([[[1.0, 0.99, 0.0], [10.0, 0.0, 0.0]]])
+    pred, conf = _choose_tokens(logits, temperature=0.0)
+    assert pred.tolist() == [[0, 0]]
+    assert float(conf[0, 0]) < 0.6
+    assert float(conf[0, 1]) > 0.99
+    assert float(conf[0, 1]) > float(conf[0, 0])
+
+
+def test_draw_state_tokens_flipped_preserves_piece_colors():
+    from scripts.visualize_denoising import GLYPHS, _draw_state_tokens
+
+    class _FakeAx:
+        def __init__(self):
+            self.texts = []
+
+        def clear(self):
+            self.texts.clear()
+
+        def add_patch(self, _patch):
+            pass
+
+        def text(self, x, y, s, **_kwargs):
+            self.texts.append((x, y, s))
+
+        def annotate(self, *_args, **_kwargs):
+            pass
+
+        def set_xlim(self, *_args):
+            pass
+
+        def set_ylim(self, *_args):
+            pass
+
+        def set_xticks(self, *_args):
+            pass
+
+        def set_yticks(self, *_args):
+            pass
+
+        def set_aspect(self, *_args):
+            pass
+
+        def set_title(self, *_args, **_kwargs):
+            pass
+
+    board = chess.Board("4k3/8/8/8/8/8/8/4K3 b - - 0 1")
+    canon, flipped = canonicalize_board(board)
+    assert flipped is True
+
+    ax = _FakeAx()
+    _draw_state_tokens(ax, encode_state(canon), "test", flipped=True)
+    # Real Black king sits on e8 (y=7.5); real White king sits on e1 (y=0.5).
+    e8_glyphs = [s for x, y, s in ax.texts if x == 4.5 and y == 7.5]
+    e1_glyphs = [s for x, y, s in ax.texts if x == 4.5 and y == 0.5]
+    assert GLYPHS["k"] in e8_glyphs
+    assert GLYPHS["K"] in e1_glyphs
+
+
+def test_ar_temperature_pv_matches_move():
+    torch.manual_seed(0)
+    cfg = ModelConfig(d_model=64, n_layers=2, n_heads=4, ffn_dim=128, n_plies=4)
+    model = ChessTransformer(cfg)
+    model.eval()
+    board = chess.Board("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2")
+    for _ in range(5):
+        res = sample_move(model, board, mode="ar", temperature=0.8)
+        assert res.move in board.legal_moves
+        assert len(res.pv_moves) >= 1
+        assert res.pv_moves[0] == res.move.uci()
+
+
+def test_prepare_data_no_canonicalize_cp_sign(tmp_path: Path):
+    # Black to move with White-perspective cp=+150 -> side-to-move cp must be -150.
+    eval_jsonl = tmp_path / "evals.jsonl"
+    rec = {
+        "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+        "evals": [{"depth": 20, "pvs": [{"cp": 150, "line": "e7e5 g1f3 b8c6 f1b5"}]}],
+    }
+    eval_jsonl.write_text(json.dumps(rec) + "\n")
+    out_dir = tmp_path / "shards"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/prepare_data.py",
+            "--eval-zst",
+            str(eval_jsonl),
+            "--out-dir",
+            str(out_dir),
+            "--no-canonicalize",
+            "--val-evals",
+            "0",
+        ],
+        check=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    cp = np.load(out_dir / "train" / "cp.npy")
+    assert cp.tolist() == [-150.0]
+
+
+def test_eval_puzzles_and_analyze_deviation_guards(tmp_path: Path):
+    ckpt = tmp_path / "tiny.pt"
+    cfg = ModelConfig(d_model=32, n_layers=1, n_heads=4, ffn_dim=64, n_plies=4)
+    model = ChessTransformer(cfg)
+    torch.save({"step": 1, "model": model.state_dict(), "config": cfg.to_dict()}, ckpt)
+
+    # Blank line and empty solution_moves must be skipped without counting as solved.
+    puzzles_path = tmp_path / "puzzles.jsonl"
+    puzzles_path.write_text(
+        "\n"
+        + json.dumps({"id": "empty", "fen": chess.STARTING_FEN, "solution_moves": [], "rating": 1500})
+        + "\n"
+        + json.dumps({"id": "ok", "fen": chess.STARTING_FEN, "solution_moves": ["e2e4", "e7e5"], "rating": 1500})
+        + "\n"
+    )
+    eval_out = tmp_path / "eval.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/eval_puzzles.py",
+            "--checkpoint",
+            str(ckpt),
+            "--puzzles",
+            str(puzzles_path),
+            "--mode",
+            "plain",
+            "--steps",
+            "2",
+            "--out-json",
+            str(eval_out),
+        ],
+        check=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    rep = json.loads(eval_out.read_text())
+    assert rep["total_puzzles"] == 1
+    assert "remask_frac" in rep and "temperature" in rep
+    assert "first_acc" in rep["by_rating"]["1200-1599"]
+
+    # Truncated game at max_plies=2 must be recorded as unfinished, not draw.
+    dev_out = tmp_path / "dev.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/analyze_deviation.py",
+            "--checkpoint",
+            str(ckpt),
+            "--opponent",
+            "random",
+            "--mode",
+            "plain",
+            "--steps",
+            "2",
+            "--games",
+            "1",
+            "--max-plies",
+            "2",
+            "--out-json",
+            str(dev_out),
+        ],
+        check=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    dev = json.loads(dev_out.read_text())
+    assert dev["unfinished"] == 1
+    assert dev["draws"] == 0
+    assert dev["finished_games"] == 0
+    assert dev["score_rate"] is None
+
+
+def test_proseco_backward_finite_nonzero_grads():
+    torch.manual_seed(0)
+    cfg = ModelConfig(d_model=64, n_layers=2, n_heads=4, ffn_dim=128, n_plies=4)
+    model = ChessTransformer(cfg)
+    board = chess.Board()
+    packed, _ = pack_trajectory(board, ["e2e4", "e7e5", "g1f3", "b8c6"], n_plies=4)
+    batch = torch.from_numpy(np.stack([packed, packed], axis=0)).long()
+    wdl = torch.tensor([2, 1], dtype=torch.long)
+
+    loss, metrics = compute_batch_loss(
+        model,
+        batch,
+        wdl,
+        mode="proseco",
+        lambda_schedule="linear",
+        a0_weight=12.0,
+        move_weight=6.0,
+        wdl_weight=0.2,
+        proseco_weight=1.0,
+        proseco_temp=1.0,
+    )
+    assert torch.isfinite(loss)
+    assert "corr_ce" in metrics and "draft_err" in metrics
+    loss.backward()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert grads and all(torch.isfinite(g).all() for g in grads)
+    assert any(g.abs().sum().item() > 0 for g in grads)
