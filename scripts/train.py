@@ -16,12 +16,14 @@ Fine-tune ProSeCo on top of an existing masked diffusion checkpoint:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
 import sys
 import time
 from pathlib import Path
+from typing import Callable
 
 import torch
 import torch.distributed as dist
@@ -58,6 +60,13 @@ def cleanup_ddp(is_ddp: bool) -> None:
         dist.destroy_process_group()
 
 
+def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    raw = model.module if isinstance(model, DDP) else model
+    if hasattr(raw, "_orig_mod"):
+        raw = raw._orig_mod
+    return raw
+
+
 def lambda_weight(t: torch.Tensor, schedule: str) -> torch.Tensor:
     """Time-dependent loss weight per example (t=1 is fully masked, t=0 is clean).
 
@@ -70,7 +79,8 @@ def lambda_weight(t: torch.Tensor, schedule: str) -> torch.Tensor:
     if schedule == "linear":
         return (1.0 - t).clamp(min=0.05)
     if schedule == "reciprocal":
-        return (1.0 / t.clamp(min=0.05)).clamp(max=20.0)
+        # Clamping t at 0.05 bounds the reciprocal weight to <= 20.0.
+        return 1.0 / t.clamp(min=0.05)
     raise ValueError(f"unknown lambda schedule: {schedule}")
 
 
@@ -85,7 +95,7 @@ def get_lr(step: int, total_steps: int, warmup_steps: int, max_lr: float, min_lr
 
 
 def compute_batch_loss(
-    model: ChessTransformer,
+    model: torch.nn.Module,
     tokens: torch.Tensor,
     wdl_targets: torch.Tensor,
     mode: str,
@@ -95,25 +105,34 @@ def compute_batch_loss(
     wdl_weight: float,
     proseco_weight: float,
     proseco_temp: float,
+    pass1_backward_fn: Callable[[torch.Tensor], None] | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute training loss for one batch under mode in {'ar', 'mdm', 'proseco'}."""
+    """Compute training loss for one batch under mode in {'ar', 'mdm', 'proseco'}.
+
+    When `pass1_backward_fn` is provided in `proseco` mode, Pass 1's loss
+    (including auxiliary WDL loss) is passed to `pass1_backward_fn` before
+    Pass 2's forward pass so Pass 1 activations are freed immediately (halving
+    peak VRAM on 40 GB GPUs). The returned tensor is then Pass 2's scaled loss.
+    """
     bsz, seq_len = tokens.shape
     device = tokens.device
     fut_len = seq_len - STATE_LEN
+    raw_model = _unwrap_model(model)
 
     # Upweight move tokens (only ~2% of future positions) relative to board squares.
+    # Note: a0_weight overrides move_weight at index 0 rather than multiplying it.
     pos_weights = torch.ones(fut_len, device=device, dtype=torch.float32)
     if move_weight != 1.0:
         pos_weights[::BLOCK_LEN] = move_weight
     if a0_weight != 1.0:
         pos_weights[0] = a0_weight
 
-    wdl_loss = torch.zeros((), device=device, dtype=torch.float32)
+    has_wdl = wdl_weight > 0.0 and bool((wdl_targets != -100).any().item())
 
     if mode == "ar":
         logits, wdl_logits = model(tokens, t=None, is_causal=True)
         # Position i predicts token i+1, so slice logits [66:-1] against targets [67:].
-        pred_logits = model.mask_invalid_logits(logits[:, STATE_LEN - 1 : -1, :], start_pos=STATE_LEN)
+        pred_logits = raw_model.mask_invalid_logits(logits[:, STATE_LEN - 1 : -1, :], start_pos=STATE_LEN)
         targets = tokens[:, STATE_LEN:]
         per_tok = F.cross_entropy(
             pred_logits.float().reshape(-1, VOCAB_SIZE),
@@ -121,6 +140,7 @@ def compute_batch_loss(
             reduction="none",
         ).view(bsz, fut_len)
         main_loss = (per_tok * pos_weights.unsqueeze(0)).sum() / (bsz * pos_weights.sum())
+        # Greedy token match over all valid move-slot tokens (not restricted to legal_moves).
         a0_acc = (pred_logits[:, 0, :].argmax(dim=-1) == targets[:, 0]).float().mean()
         metrics = {"ce": float(main_loss.detach()), "a0_acc": float(a0_acc.detach())}
     else:
@@ -134,57 +154,88 @@ def compute_batch_loss(
         z_t = tokens.clone()
         z_t[:, STATE_LEN:][is_masked] = MASK_ID
 
-        logits_1, wdl_logits = model(z_t, t=t, is_causal=False)
-        pred_1 = model.mask_invalid_logits(logits_1[:, STATE_LEN:, :], start_pos=STATE_LEN)
-        targets = tokens[:, STATE_LEN:]
+        pass1_ctx = (
+            model.no_sync()
+            if (mode == "proseco" and pass1_backward_fn is not None and isinstance(model, DDP))
+            else contextlib.nullcontext()
+        )
+        with pass1_ctx:
+            logits_1, wdl_logits = model(z_t, t=t, is_causal=False)
+            pred_1 = raw_model.mask_invalid_logits(logits_1[:, STATE_LEN:, :], start_pos=STATE_LEN)
+            targets = tokens[:, STATE_LEN:]
 
-        per_tok = F.cross_entropy(
-            pred_1.float().reshape(-1, VOCAB_SIZE),
-            targets.reshape(-1),
-            reduction="none",
-        ).view(bsz, fut_len)
+            per_tok = F.cross_entropy(
+                pred_1.float().reshape(-1, VOCAB_SIZE),
+                targets.reshape(-1),
+                reduction="none",
+            ).view(bsz, fut_len)
 
-        tok_w = is_masked.float() * pos_weights.unsqueeze(0)
-        row_loss = (per_tok * tok_w).sum(dim=1) / tok_w.sum(dim=1).clamp(min=1.0)
-        w_t = lambda_weight(t, lambda_schedule)
-        mdm_loss = (row_loss * w_t).sum() / w_t.sum().clamp(min=1e-6)
+            tok_w = is_masked.float() * pos_weights.unsqueeze(0)
+            row_loss = (per_tok * tok_w).sum(dim=1) / tok_w.sum(dim=1).clamp(min=1.0)
+            w_t = lambda_weight(t, lambda_schedule)
+            mdm_loss = (row_loss * w_t).sum() / w_t.sum().clamp(min=1e-6)
 
-        a0_mask = is_masked[:, 0]
-        if a0_mask.any():
-            a0_acc = (pred_1[a0_mask, 0, :].argmax(dim=-1) == targets[a0_mask, 0]).float().mean()
-        else:
-            a0_acc = torch.zeros((), device=device)
+            metrics: dict[str, float] = {"mdm_ce": float(mdm_loss.detach())}
+            # Greedy token match over all valid move-slot tokens (not restricted to legal_moves).
+            # Skip logging a0_acc when no sequence in the batch masked A_0 so averages stay unbiased.
+            a0_mask = is_masked[:, 0]
+            if a0_mask.any():
+                a0_acc = (pred_1[a0_mask, 0, :].argmax(dim=-1) == targets[a0_mask, 0]).float().mean()
+                metrics["a0_acc"] = float(a0_acc.detach())
 
-        main_loss = mdm_loss
-        metrics = {"mdm_ce": float(mdm_loss.detach()), "a0_acc": float(a0_acc.detach())}
+            pass1_loss = mdm_loss
+            if has_wdl:
+                wdl_loss = F.cross_entropy(wdl_logits.float(), wdl_targets, ignore_index=-100)
+                pass1_loss = pass1_loss + wdl_weight * wdl_loss
+                metrics["wdl_ce"] = float(wdl_loss.detach())
+
+            if mode == "proseco":
+                # Pass 2: sample replacements from Pass 1 (detached) on masked slots,
+                # keeping already-visible tokens intact, and train the same network at
+                # t=0 to correct Pass 1's mistakes while preserving good tokens.
+                with torch.no_grad():
+                    probs = F.softmax(pred_1.float() / max(proseco_temp, 1e-6), dim=-1)
+                    draft_fut = torch.multinomial(
+                        probs.reshape(bsz * fut_len, VOCAB_SIZE), num_samples=1
+                    ).view(bsz, fut_len)
+                    x_hat = tokens.clone()
+                    x_hat[:, STATE_LEN:][is_masked] = draft_fut[is_masked]
+                    err_rate = (x_hat[:, STATE_LEN:] != targets).float().mean()
+
+                split_pass1_total = 0.0
+                if pass1_backward_fn is not None:
+                    split_pass1_total = float(pass1_loss.detach())
+                    pass1_backward_fn(pass1_loss)
+                    del logits_1, pred_1, per_tok, wdl_logits, mdm_loss, pass1_loss
 
         if mode == "proseco":
-            # Pass 2: sample a full draft from Pass 1 (detached) and train the same
-            # network at t=0 to correct its own mistakes while preserving good tokens.
-            with torch.no_grad():
-                probs = F.softmax(pred_1.float() / max(proseco_temp, 1e-6), dim=-1)
-                draft_fut = torch.multinomial(
-                    probs.view(bsz * fut_len, VOCAB_SIZE), num_samples=1
-                ).view(bsz, fut_len)
-                x_hat = tokens.clone()
-                # Keep already-visible tokens or replace full future with sampled draft.
-                x_hat[:, STATE_LEN:][is_masked] = draft_fut[is_masked]
-                err_rate = (x_hat[:, STATE_LEN:] != targets).float().mean()
-
             t_zero = torch.zeros(bsz, device=device)
-            logits_2, _ = model(x_hat, t=t_zero, is_causal=False)
-            pred_2 = model.mask_invalid_logits(logits_2[:, STATE_LEN:, :], start_pos=STATE_LEN)
+            logits_2, wdl_logits_2 = model(x_hat, t=t_zero, is_causal=False)
+            pred_2 = raw_model.mask_invalid_logits(logits_2[:, STATE_LEN:, :], start_pos=STATE_LEN)
             corr_per_tok = F.cross_entropy(
                 pred_2.float().reshape(-1, VOCAB_SIZE),
                 targets.reshape(-1),
                 reduction="none",
             ).view(bsz, fut_len)
             corr_loss = (corr_per_tok * pos_weights.unsqueeze(0)).sum() / (bsz * pos_weights.sum())
-            main_loss = mdm_loss + proseco_weight * corr_loss
             metrics["corr_ce"] = float(corr_loss.detach())
             metrics["draft_err"] = float(err_rate.detach())
 
-    if wdl_weight > 0.0 and (wdl_targets != -100).any():
+            if pass1_backward_fn is not None:
+                # Attach zero-weight value_head term so DDP with find_unused_parameters=True
+                # still all-reduces value_head gradients accumulated during Pass 1 no_sync.
+                main_loss = proseco_weight * corr_loss + 0.0 * wdl_logits_2.float().sum()
+                metrics["total"] = split_pass1_total + float(main_loss.detach())
+                return main_loss, metrics
+
+            main_loss = pass1_loss + proseco_weight * corr_loss
+        else:
+            main_loss = pass1_loss
+
+        metrics["total"] = float(main_loss.detach())
+        return main_loss, metrics
+
+    if has_wdl:
         wdl_loss = F.cross_entropy(wdl_logits.float(), wdl_targets, ignore_index=-100)
         main_loss = main_loss + wdl_weight * wdl_loss
         metrics["wdl_ce"] = float(wdl_loss.detach())
@@ -195,7 +246,7 @@ def compute_batch_loss(
 
 @torch.no_grad()
 def run_validation(
-    model: ChessTransformer,
+    model: torch.nn.Module,
     val_loader: DataLoader,
     device: torch.device,
     args: argparse.Namespace,
@@ -203,42 +254,41 @@ def run_validation(
 ) -> dict[str, float]:
     model.eval()
     totals: dict[str, float] = {}
-    count = 0
-    for i, batch in enumerate(val_loader):
-        if i >= max_batches:
-            break
-        tokens = batch["tokens"].to(device, non_blocking=True)
-        wdl = batch["wdl"].to(device, non_blocking=True)
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.bf16 and device.type == "cuda"):
-            _, metrics = compute_batch_loss(
-                model,
-                tokens,
-                wdl,
-                mode=args.mode,
-                lambda_schedule=args.lambda_schedule,
-                a0_weight=args.a0_weight,
-                move_weight=args.move_weight,
-                wdl_weight=args.wdl_weight,
-                proseco_weight=args.proseco_weight,
-                proseco_temp=args.proseco_temp,
-            )
-        for k, v in metrics.items():
-            totals[k] = totals.get(k, 0.0) + v
-        count += 1
+    counts: dict[str, int] = {}
+    devices = [device.index] if device.type == "cuda" and device.index is not None else []
+    # Isolate and fix RNG state so validation masks are comparable across evals
+    # and rank 0's training RNG does not drift relative to other DDP ranks.
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(args.seed)
+        for i, batch in enumerate(val_loader):
+            if i >= max_batches:
+                break
+            tokens = batch["tokens"].to(device, non_blocking=True)
+            wdl = batch["wdl"].to(device, non_blocking=True)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.bf16 and device.type == "cuda"):
+                _, metrics = compute_batch_loss(
+                    model,
+                    tokens,
+                    wdl,
+                    mode=args.mode,
+                    lambda_schedule=args.lambda_schedule,
+                    a0_weight=args.a0_weight,
+                    move_weight=args.move_weight,
+                    wdl_weight=args.wdl_weight,
+                    proseco_weight=args.proseco_weight,
+                    proseco_temp=args.proseco_temp,
+                )
+            for k, v in metrics.items():
+                totals[k] = totals.get(k, 0.0) + v
+                counts[k] = counts.get(k, 0) + 1
     model.train()
-    return {k: v / max(1, count) for k, v in totals.items()}
+    return {k: v / max(1, counts[k]) for k, v in totals.items()}
 
-
-def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
-    raw = model.module if isinstance(model, DDP) else model
-    if hasattr(raw, "_orig_mod"):
-        raw = raw._orig_mod
-    return raw
 
 
 def save_checkpoint(
     path: Path,
-    model: ChessTransformer,
+    model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     step: int,
     cfg: ModelConfig,
@@ -246,6 +296,7 @@ def save_checkpoint(
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw_model = _unwrap_model(model)
+    tmp_path = path.with_name(f".{path.name}.tmp")
     torch.save(
         {
             "step": step,
@@ -255,8 +306,9 @@ def save_checkpoint(
             "mode": args.mode,
             "args": vars(args),
         },
-        path,
+        tmp_path,
     )
+    os.replace(tmp_path, path)
 
 
 def parse_args() -> argparse.Namespace:
@@ -275,7 +327,7 @@ def parse_args() -> argparse.Namespace:
 
     # Loss & diffusion options
     p.add_argument("--lambda-schedule", choices=("uniform", "linear", "reciprocal"), default="linear")
-    p.add_argument("--a0-weight", type=float, default=1.0, help="Relative weight on root move A_0")
+    p.add_argument("--a0-weight", type=float, default=1.0, help="Relative weight on root move A_0 (overrides move-weight at slot 0)")
     p.add_argument("--move-weight", type=float, default=1.0, help="Relative weight on all move tokens A_0..A_{H-1}")
     p.add_argument("--wdl-weight", type=float, default=0.2, help="Aux WDL head loss weight (0 disables)")
     p.add_argument("--proseco-weight", type=float, default=1.0)
@@ -318,7 +370,7 @@ def main() -> None:
     train_dir = args.data_dir / "train" if (args.data_dir / "train").exists() else args.data_dir
     val_dir = args.data_dir / "val"
     train_ds = TrajectoryShardDataset(train_dir, in_memory=args.in_memory)
-    val_ds = TrajectoryShardDataset(val_dir, in_memory=args.in_memory) if val_dir.exists() else None
+    val_ds = TrajectoryShardDataset(val_dir, in_memory=args.in_memory) if (is_main and val_dir.exists()) else None
 
     n_plies = int(train_ds.meta.get("n_plies", train_ds.seq_len // BLOCK_LEN))
     canonicalized = bool(train_ds.meta.get("canonicalized", True))
@@ -371,9 +423,18 @@ def main() -> None:
             print(f"[train] resumed optimizer at step {start_step}")
 
     if is_ddp:
-        model = DDP(model, device_ids=[device.index] if device.type == "cuda" else None)
+        # find_unused_parameters=True supports ar mode (t_mlp unused) and wdl_weight=0.
+        model = DDP(
+            model,
+            device_ids=[device.index] if device.type == "cuda" else None,
+            find_unused_parameters=True,
+        )
 
-    sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True) if is_ddp else None
+    sampler = (
+        DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, seed=args.seed)
+        if is_ddp
+        else None
+    )
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
@@ -391,7 +452,7 @@ def main() -> None:
 
     if is_main:
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        raw = model.module if isinstance(model, DDP) else model
+        raw = _unwrap_model(model)
         print(
             f"[train] mode={args.mode} params={raw.num_parameters() / 1e6:.2f}M "
             f"examples={len(train_ds):,} seq_len={cfg.seq_len} world={world_size}"
@@ -405,6 +466,7 @@ def main() -> None:
     step = start_step
     t0 = time.time()
     running: dict[str, float] = {}
+    running_counts: dict[str, int] = {}
     running_n = 0
 
     model.train()
@@ -415,6 +477,7 @@ def main() -> None:
 
         optimizer.zero_grad(set_to_none=True)
         step_metrics: dict[str, float] = {}
+        step_counts: dict[str, int] = {}
 
         for micro in range(args.grad_accum):
             try:
@@ -428,7 +491,14 @@ def main() -> None:
 
             tokens = batch["tokens"].to(device, non_blocking=True)
             wdl = batch["wdl"].to(device, non_blocking=True)
-            sync_ctx = model.no_sync() if (is_ddp and micro < args.grad_accum - 1) else torch.enable_grad()
+
+            # In ProSeCo mode, compute_batch_loss wraps Pass 1 forward+backward in
+            # DDP.no_sync() before Pass 2's forward so activation VRAM is halved and
+            # DDP runs a single all-reduce on the last micro-step.
+            def _pass1_bwd(pass1_loss: torch.Tensor) -> None:
+                (pass1_loss / args.grad_accum).backward()
+
+            sync_ctx = model.no_sync() if (is_ddp and micro < args.grad_accum - 1) else contextlib.nullcontext()
             with sync_ctx:
                 with torch.amp.autocast(
                     device_type=device.type,
@@ -436,7 +506,7 @@ def main() -> None:
                     enabled=args.bf16 and device.type == "cuda",
                 ):
                     loss, m = compute_batch_loss(
-                        model.module if isinstance(model, DDP) else model,
+                        model,
                         tokens,
                         wdl,
                         mode=args.mode,
@@ -446,28 +516,36 @@ def main() -> None:
                         wdl_weight=args.wdl_weight,
                         proseco_weight=args.proseco_weight,
                         proseco_temp=args.proseco_temp,
+                        pass1_backward_fn=_pass1_bwd if args.mode == "proseco" else None,
                     )
                     (loss / args.grad_accum).backward()
             for k, v in m.items():
-                step_metrics[k] = step_metrics.get(k, 0.0) + v / args.grad_accum
+                step_metrics[k] = step_metrics.get(k, 0.0) + v
+                step_counts[k] = step_counts.get(k, 0) + 1
 
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        if args.grad_clip > 0:
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        else:
+            grad_norm = torch.zeros((), device=device)
         optimizer.step()
         step += 1
 
         for k, v in step_metrics.items():
-            running[k] = running.get(k, 0.0) + v
+            running[k] = running.get(k, 0.0) + v / step_counts[k]
+            running_counts[k] = running_counts.get(k, 0) + 1
         running_n += 1
 
         if is_main and step % args.log_every == 0:
             elapsed = time.time() - t0
-            avg = {k: v / running_n for k, v in running.items()}
-            tok_per_s = (args.log_every * args.batch_size * args.grad_accum * world_size * cfg.seq_len) / max(elapsed, 1e-6)
+            avg = {k: v / running_counts[k] for k, v in running.items()}
+            # Counts full sequence tokens (cfg.seq_len, including unpredicted root state S_0).
+            tok_per_s = (running_n * args.batch_size * args.grad_accum * world_size * cfg.seq_len) / max(elapsed, 1e-6)
             msg = " ".join(f"{k}={v:.4f}" for k, v in avg.items())
             print(f"step {step:6d}/{args.max_steps} lr={lr:.2e} gnorm={float(grad_norm):.2f} {msg} tok/s={tok_per_s:,.0f}")
             with log_path.open("a", encoding="utf-8") as lf:
                 lf.write(json.dumps({"step": step, "split": "train", "lr": lr, "tok_s": tok_per_s, **avg}) + "\n")
             running.clear()
+            running_counts.clear()
             running_n = 0
             t0 = time.time()
 

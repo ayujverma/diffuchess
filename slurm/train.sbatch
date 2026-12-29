@@ -14,7 +14,7 @@
 # Usage:
 #   sbatch slurm/train.sbatch ar
 #   sbatch slurm/train.sbatch mdm
-#   sbatch slurm/train.sbatch proseco $SCRATCH/diffuchess/runs/mdm_41m/latest.pt
+#   sbatch slurm/train.sbatch proseco $SCRATCH/diffuchess/runs/mdm_41m_<timestamp>/latest.pt
 set -euo pipefail
 
 MODE="${1:-mdm}"
@@ -32,7 +32,7 @@ cd "$REPO_DIR"
 
 EXTRA_ARGS=()
 if [[ -n "$INIT_FROM" ]]; then
-  EXTRA_ARGS+=(--init-from "$INIT_FROM" --lr 1e-4 --warmup-steps 500 --max-steps 5000)
+  EXTRA_ARGS+=(--init-from "$INIT_FROM" --lr 1e-4 --min-lr 1e-5 --warmup-steps 500 --max-steps 5000)
 fi
 
 torchrun --standalone --nproc_per_node="$NGPUS" scripts/train.py \

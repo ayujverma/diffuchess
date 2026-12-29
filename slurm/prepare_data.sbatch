@@ -25,14 +25,16 @@ cd "$REPO_DIR"
 
 if [[ ! -f "$RAW_DIR/lichess_db_puzzle.csv.zst" ]]; then
   echo "[prep] downloading lichess puzzle db..."
-  curl -L -o "$RAW_DIR/lichess_db_puzzle.csv.zst" \
+  curl -fSL -o "$RAW_DIR/lichess_db_puzzle.csv.zst.part" \
     https://database.lichess.org/lichess_db_puzzle.csv.zst
+  mv "$RAW_DIR/lichess_db_puzzle.csv.zst.part" "$RAW_DIR/lichess_db_puzzle.csv.zst"
 fi
 
 if [[ ! -f "$RAW_DIR/lichess_db_eval.jsonl.zst" ]]; then
   echo "[prep] downloading lichess eval db..."
-  curl -L -o "$RAW_DIR/lichess_db_eval.jsonl.zst" \
+  curl -fSL -o "$RAW_DIR/lichess_db_eval.jsonl.zst.part" \
     https://database.lichess.org/lichess_db_eval.jsonl.zst
+  mv "$RAW_DIR/lichess_db_eval.jsonl.zst.part" "$RAW_DIR/lichess_db_eval.jsonl.zst"
 fi
 
 python scripts/prepare_data.py \

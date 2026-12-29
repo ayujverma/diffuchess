@@ -47,7 +47,7 @@ def open_text_stream(path: Path) -> io.TextIOWrapper:
     if path.suffix == ".zst":
         fh = path.open("rb")
         dctx = zstd.ZstdDecompressor()
-        reader = dctx.stream_reader(fh)
+        reader = dctx.stream_reader(fh, read_across_frames=True)
         return io.TextIOWrapper(reader, encoding="utf-8", errors="replace")
     return path.open("r", encoding="utf-8", errors="replace")
 
@@ -155,12 +155,12 @@ class _ChunkCollector:
         if not self._tok_chunks:
             raise RuntimeError("zero examples collected")
         tok = np.concatenate(self._tok_chunks, axis=0)
-        cp = np.concatenate(self._cp_chunks, axis=0)
-        gap = np.concatenate(self._gap_chunks, axis=0)
-        src = np.concatenate(self._src_chunks, axis=0)
         self._tok_chunks.clear()
+        cp = np.concatenate(self._cp_chunks, axis=0)
         self._cp_chunks.clear()
+        gap = np.concatenate(self._gap_chunks, axis=0)
         self._gap_chunks.clear()
+        src = np.concatenate(self._src_chunks, axis=0)
         self._src_chunks.clear()
         return tok, cp, gap, src
 
@@ -332,7 +332,10 @@ def main() -> None:
                     if val_puzzle_count < args.val_puzzles:
                         ply_keys = puzzle_position_keys(board, sol_moves, canonicalize=canonicalize)
                         # In single-pass streaming, skip a val candidate if an earlier train
-                        # puzzle already claimed any position along its solution line.
+                        # puzzle's root already claimed any position along its solution line.
+                        # Note: rare reverse-order case (an earlier train puzzle whose later
+                        # ply S_1..S_{n_plies-1} enters a later val puzzle) would require a
+                        # two-pass scan or storing all n_plies keys in `seen`.
                         if any(k in seen for k in ply_keys):
                             continue
                         val_puzzle_keys.update(ply_keys)
@@ -355,6 +358,12 @@ def main() -> None:
                     continue
                 if len(sol_moves) < args.n_plies or key in seen or key in val_puzzle_keys:
                     continue
+                if val_puzzle_keys:
+                    cand_keys = puzzle_position_keys(
+                        board, sol_moves[: max(0, args.n_plies - 1)], canonicalize=canonicalize
+                    )
+                    if any(k in val_puzzle_keys for k in cand_keys):
+                        continue
                 try:
                     packed, _ = pack_trajectory(board, sol_moves, n_plies=args.n_plies, canonicalize=canonicalize)
                 except ValueError:
@@ -383,14 +392,20 @@ def main() -> None:
             key = dedup_key(board, canonicalize=canonicalize)
             if key in seen or key in val_puzzle_keys:
                 continue
+            if val_puzzle_keys:
+                cand_keys = puzzle_position_keys(
+                    board, pv_moves[: max(0, args.n_plies - 1)], canonicalize=canonicalize
+                )
+                if any(k in val_puzzle_keys for k in cand_keys):
+                    continue
             try:
-                packed, flipped = pack_trajectory(board, pv_moves, n_plies=args.n_plies, canonicalize=canonicalize)
+                packed, _ = pack_trajectory(board, pv_moves, n_plies=args.n_plies, canonicalize=canonicalize)
             except ValueError:
                 skipped_illegal += 1
                 continue
 
-            # Lichess eval cp is White-perspective; flip sign when S_0 was mirrored from Black.
-            cp_stm = -cp_white if flipped else cp_white
+            # Lichess eval cp is White-perspective; convert to side-to-move even if --no-canonicalize.
+            cp_stm = -cp_white if board.turn == chess.BLACK else cp_white
             seen.add(key)
             collector.add(packed, cp=cp_stm, cp_gap=cp_gap, src=0)
             phase_counts[phase] += 1
