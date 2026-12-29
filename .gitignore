@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# Data & artifacts
+data/
+runs/
+checkpoints/
+*.npy
+*.npz
+*.pt
+*.pth
+*.zst
+*.pgn
+*.jsonl
+*.bin
+*.log
+
+# Local tooling / IDE
+.vscode/
+.idea/
+.DS_Store
+wandb/
