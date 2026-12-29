@@ -1,18 +1,16 @@
 """Stream Lichess eval and puzzle archives into memory-mapped training shards.
 
-Avoids decompressing multi-GB .zst archives to disk. Reads directly from
-`lichess_db_eval.jsonl.zst` (already annotated with Stockfish NNUE PVs) and
-`lichess_db_puzzle.csv.zst` (rated, forcing tactical lines), applies root
-color canonicalization, deduplicates positions by board key, and holds out a
-deterministic puzzle split for evaluation.
+Streams directly from `.zst` archives without decompressing them to disk, and
+buffers examples in fixed-size numpy chunks (rather than millions of Python
+array objects) so RAM stays low even at 10M-50M positions.
 
 Example:
     python scripts/prepare_data.py \
         --eval-zst data/raw/lichess_db_eval.jsonl.zst \
         --puzzle-zst data/raw/lichess_db_puzzle.csv.zst \
         --out-dir data/shards/v1 \
-        --max-evals 5000000 \
-        --max-puzzles 600000 \
+        --max-evals 10000000 \
+        --max-puzzles 1000000 \
         --val-puzzles 25000 \
         --min-depth 16 \
         --n-plies 4
@@ -26,6 +24,7 @@ import hashlib
 import io
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Iterator
 
@@ -40,6 +39,7 @@ from diffuchess.encoding import pack_trajectory
 from diffuchess.vocab import BLOCK_LEN
 
 MATE_CP = 1000.0
+CHUNK_SIZE = 250_000
 
 
 def open_text_stream(path: Path) -> io.TextIOWrapper:
@@ -74,10 +74,11 @@ def board_phase(board: chess.Board) -> str:
     return "middlegame"
 
 
-def dedup_key(board: chess.Board) -> str:
-    """Board position key ignoring move clocks so transpositions dedup cleanly."""
+def dedup_key(board: chess.Board) -> bytes:
+    """8-byte hash of board FEN ignoring clocks so dedup stays compact at 50M rows."""
     parts = board.fen().split(" ")
-    return " ".join(parts[:4])
+    core = " ".join(parts[:4]).encode("ascii")
+    return hashlib.blake2b(core, digest_size=8).digest()
 
 
 def is_val_puzzle(puzzle_id: str, val_fraction_bps: int = 500) -> bool:
@@ -85,6 +86,62 @@ def is_val_puzzle(puzzle_id: str, val_fraction_bps: int = 500) -> bool:
     digest = hashlib.blake2b(puzzle_id.encode("utf-8"), digest_size=4).digest()
     bucket = int.from_bytes(digest, "little") % 10000
     return bucket < val_fraction_bps
+
+
+class _ChunkCollector:
+    """Collect rows in contiguous numpy chunks instead of millions of small arrays."""
+
+    def __init__(self, seq_len: int, chunk_size: int = CHUNK_SIZE):
+        self.seq_len = seq_len
+        self.chunk_size = chunk_size
+        self._tok_chunks: list[np.ndarray] = []
+        self._cp_chunks: list[np.ndarray] = []
+        self._gap_chunks: list[np.ndarray] = []
+        self._src_chunks: list[np.ndarray] = []
+        self._pos = 0
+        self.total = 0
+        self._alloc_chunk()
+
+    def _alloc_chunk(self) -> None:
+        self._cur_tok = np.empty((self.chunk_size, self.seq_len), dtype=np.uint16)
+        self._cur_cp = np.empty(self.chunk_size, dtype=np.float32)
+        self._cur_gap = np.empty(self.chunk_size, dtype=np.float32)
+        self._cur_src = np.empty(self.chunk_size, dtype=np.uint8)
+        self._pos = 0
+
+    def _flush(self) -> None:
+        if self._pos == 0:
+            return
+        self._tok_chunks.append(self._cur_tok[: self._pos])
+        self._cp_chunks.append(self._cur_cp[: self._pos])
+        self._gap_chunks.append(self._cur_gap[: self._pos])
+        self._src_chunks.append(self._cur_src[: self._pos])
+        self._alloc_chunk()
+
+    def add(self, tok: np.ndarray, cp: float, cp_gap: float, src: int) -> None:
+        idx = self._pos
+        self._cur_tok[idx] = tok
+        self._cur_cp[idx] = cp
+        self._cur_gap[idx] = cp_gap
+        self._cur_src[idx] = src
+        self._pos += 1
+        self.total += 1
+        if self._pos == self.chunk_size:
+            self._flush()
+
+    def finalize(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self._flush()
+        if not self._tok_chunks:
+            raise RuntimeError("zero examples collected")
+        tok = np.concatenate(self._tok_chunks, axis=0)
+        cp = np.concatenate(self._cp_chunks, axis=0)
+        gap = np.concatenate(self._gap_chunks, axis=0)
+        src = np.concatenate(self._src_chunks, axis=0)
+        self._tok_chunks.clear()
+        self._cp_chunks.clear()
+        self._gap_chunks.clear()
+        self._src_chunks.clear()
+        return tok, cp, gap, src
 
 
 def iter_eval_rows(
@@ -142,10 +199,7 @@ def iter_eval_rows(
             yield board, pv_moves[:n_plies], cp0, cp_gap, board_phase(board)
 
 
-def iter_puzzle_rows(
-    path: Path,
-    n_plies: int,
-) -> Iterator[tuple[str, chess.Board, list[str], int, str]]:
+def iter_puzzle_rows(path: Path) -> Iterator[tuple[str, chess.Board, list[str], int, str]]:
     """Yield (puzzle_id, start_board, solution_moves, rating, themes).
 
     Note: In Lichess puzzles, column `FEN` is BEFORE the opponent's blunder,
@@ -160,7 +214,6 @@ def iter_puzzle_rows(
             if not pid or not fen or not moves_str:
                 continue
             raw_moves = moves_str.split()
-            # Need 1 blunder move + at least 1 solution move for eval (n_plies+1 for train).
             if len(raw_moves) < 2:
                 continue
             try:
@@ -172,6 +225,40 @@ def iter_puzzle_rows(
             rating = int(row.get("Rating", 0) or 0)
             themes = row.get("Themes", "")
             yield pid, board, raw_moves[1:], rating, themes
+
+
+def _write_split(
+    out_dir: Path,
+    tok: np.ndarray,
+    cp: np.ndarray,
+    gap: np.ndarray,
+    src: np.ndarray,
+    indices: np.ndarray,
+    meta: dict,
+) -> None:
+    """Write a shuffled slice directly to .npy files without duplicating full arrays."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = int(indices.shape[0])
+    seq_len = int(tok.shape[1])
+
+    tok_mm = np.lib.format.open_memmap(out_dir / "tokens.npy", mode="w+", dtype=np.uint16, shape=(n, seq_len))
+    cp_mm = np.lib.format.open_memmap(out_dir / "cp.npy", mode="w+", dtype=np.float32, shape=(n,))
+    gap_mm = np.lib.format.open_memmap(out_dir / "cp_gap.npy", mode="w+", dtype=np.float32, shape=(n,))
+    src_mm = np.lib.format.open_memmap(out_dir / "source.npy", mode="w+", dtype=np.uint8, shape=(n,))
+
+    step = 200_000
+    for start in range(0, n, step):
+        end = min(n, start + step)
+        idx = indices[start:end]
+        tok_mm[start:end] = tok[idx]
+        cp_mm[start:end] = cp[idx]
+        gap_mm[start:end] = gap[idx]
+        src_mm[start:end] = src[idx]
+
+    del tok_mm, cp_mm, gap_mm, src_mm
+    meta = {**meta, "num_examples": n, "seq_len": seq_len}
+    with (out_dir / "meta.json").open("w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
 
 
 def parse_args() -> argparse.Namespace:
@@ -190,38 +277,15 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _write_split(
-    out_dir: Path,
-    tokens: list[np.ndarray],
-    cps: list[float],
-    gaps: list[float],
-    sources: list[int],
-    meta: dict,
-) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if not tokens:
-        raise RuntimeError(f"no examples collected for split {out_dir}")
-    tok_arr = np.stack(tokens, axis=0).astype(np.uint16, copy=False)
-    np.save(out_dir / "tokens.npy", tok_arr)
-    np.save(out_dir / "cp.npy", np.asarray(cps, dtype=np.float32))
-    np.save(out_dir / "cp_gap.npy", np.asarray(gaps, dtype=np.float32))
-    np.save(out_dir / "source.npy", np.asarray(sources, dtype=np.uint8))
-    meta = {**meta, "num_examples": int(tok_arr.shape[0]), "seq_len": int(tok_arr.shape[1])}
-    with (out_dir / "meta.json").open("w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2)
-
-
 def main() -> None:
     args = parse_args()
     if args.eval_zst is None and args.puzzle_zst is None:
         raise SystemExit("provide at least one of --eval-zst or --puzzle-zst")
 
+    t0 = time.time()
     canonicalize = not args.no_canonicalize
-    seen: set[str] = set()
-    tokens: list[np.ndarray] = []
-    cps: list[float] = []
-    gaps: list[float] = []
-    sources: list[int] = []
+    seen: set[bytes] = set()
+    collector = _ChunkCollector(seq_len=args.n_plies * BLOCK_LEN)
     phase_counts = {"opening": 0, "middlegame": 0, "endgame": 0}
     skipped_illegal = 0
 
@@ -229,17 +293,17 @@ def main() -> None:
     val_puzzles_path = args.out_dir / "val_puzzles.jsonl"
     val_puzzle_count = 0
     train_puzzle_count = 0
+    val_puzzle_keys: set[bytes] = set()
 
-    # Reserve puzzle positions first so we guarantee zero leakage into train.
-    val_puzzle_fens: set[str] = set()
+    # Reserve val puzzles first so we guarantee zero leakage into train.
     if args.puzzle_zst is not None:
-        print(f"[prepare] reading puzzles from {args.puzzle_zst} ...")
+        print(f"[prepare] reading puzzles from {args.puzzle_zst} ...", flush=True)
         with val_puzzles_path.open("w", encoding="utf-8") as vf:
-            for pid, board, sol_moves, rating, themes in iter_puzzle_rows(args.puzzle_zst, args.n_plies):
+            for pid, board, sol_moves, rating, themes in iter_puzzle_rows(args.puzzle_zst):
                 key = dedup_key(board)
                 if is_val_puzzle(pid):
                     if val_puzzle_count < args.val_puzzles:
-                        val_puzzle_fens.add(key)
+                        val_puzzle_keys.add(key)
                         vf.write(
                             json.dumps(
                                 {
@@ -260,30 +324,32 @@ def main() -> None:
                 if len(sol_moves) < args.n_plies or key in seen:
                     continue
                 try:
-                    packed, flipped = pack_trajectory(board, sol_moves, n_plies=args.n_plies, canonicalize=canonicalize)
+                    packed, _ = pack_trajectory(board, sol_moves, n_plies=args.n_plies, canonicalize=canonicalize)
                 except ValueError:
                     skipped_illegal += 1
                     continue
 
                 seen.add(key)
-                # Puzzles are winning tactics for the solver side (S_0).
-                tokens.append(packed)
-                cps.append(500.0)
-                gaps.append(-1.0)
-                sources.append(1)
+                collector.add(packed, cp=500.0, cp_gap=-1.0, src=1)
                 phase_counts[board_phase(board)] += 1
                 train_puzzle_count += 1
                 if train_puzzle_count % 100_000 == 0:
-                    print(f"[prepare]   puzzles kept: {train_puzzle_count:,} (val: {val_puzzle_count:,})")
+                    rate = train_puzzle_count / max(time.time() - t0, 1e-6)
+                    print(
+                        f"[prepare]   puzzles kept: {train_puzzle_count:,} (val: {val_puzzle_count:,}) "
+                        f"{rate:,.0f} rows/s",
+                        flush=True,
+                    )
 
     eval_count = 0
     if args.eval_zst is not None:
-        print(f"[prepare] reading evals from {args.eval_zst} (min_depth={args.min_depth}) ...")
+        t_eval = time.time()
+        print(f"[prepare] reading evals from {args.eval_zst} (min_depth={args.min_depth}) ...", flush=True)
         for board, pv_moves, cp_white, cp_gap, phase in iter_eval_rows(
             args.eval_zst, min_depth=args.min_depth, n_plies=args.n_plies, max_rows=args.max_evals
         ):
             key = dedup_key(board)
-            if key in seen or key in val_puzzle_fens:
+            if key in seen or key in val_puzzle_keys:
                 continue
             try:
                 packed, flipped = pack_trajectory(board, pv_moves, n_plies=args.n_plies, canonicalize=canonicalize)
@@ -294,27 +360,25 @@ def main() -> None:
             # Lichess eval cp is White-perspective; flip sign when S_0 was mirrored from Black.
             cp_stm = -cp_white if flipped else cp_white
             seen.add(key)
-            tokens.append(packed)
-            cps.append(cp_stm)
-            gaps.append(cp_gap)
-            sources.append(0)
+            collector.add(packed, cp=cp_stm, cp_gap=cp_gap, src=0)
             phase_counts[phase] += 1
             eval_count += 1
             if eval_count % 250_000 == 0:
-                print(f"[prepare]   evals kept: {eval_count:,}")
+                rate = eval_count / max(time.time() - t_eval, 1e-6)
+                print(f"[prepare]   evals kept: {eval_count:,} ({rate:,.0f} rows/s)", flush=True)
 
-    total = len(tokens)
-    if total == 0:
+    if collector.total == 0:
         raise SystemExit("zero examples survived filtering")
+
+    seen.clear()
+    val_puzzle_keys.clear()
+    tok, cp, gap, src = collector.finalize()
+    total = int(tok.shape[0])
 
     rng = np.random.default_rng(args.seed)
     perm = rng.permutation(total)
-    tokens = [tokens[i] for i in perm]
-    cps = [cps[i] for i in perm]
-    gaps = [gaps[i] for i in perm]
-    sources = [sources[i] for i in perm]
-
     n_val = min(args.val_evals, max(1, total // 20)) if total > 20 else 0
+
     base_meta = {
         "n_plies": args.n_plies,
         "block_len": BLOCK_LEN,
@@ -324,18 +388,23 @@ def main() -> None:
         "phase_counts_total": phase_counts,
         "train_puzzles_total": train_puzzle_count,
         "eval_positions_total": eval_count,
-        "val_puzzles_file": str(val_puzzles_path.name) if val_puzzle_count > 0 else None,
+        "val_puzzles_file": val_puzzles_path.name if val_puzzle_count > 0 else None,
         "val_puzzles_count": val_puzzle_count,
     }
 
     if n_val > 0:
-        _write_split(args.out_dir / "val", tokens[:n_val], cps[:n_val], gaps[:n_val], sources[:n_val], base_meta)
-        _write_split(args.out_dir / "train", tokens[n_val:], cps[n_val:], gaps[n_val:], sources[n_val:], base_meta)
+        _write_split(args.out_dir / "val", tok, cp, gap, src, perm[:n_val], base_meta)
+        _write_split(args.out_dir / "train", tok, cp, gap, src, perm[n_val:], base_meta)
     else:
-        _write_split(args.out_dir / "train", tokens, cps, gaps, sources, base_meta)
+        _write_split(args.out_dir / "train", tok, cp, gap, src, perm, base_meta)
 
-    print(f"[prepare] done: total={total:,} (train={total - n_val:,}, val={n_val:,}, val_puzzles={val_puzzle_count:,})")
-    print(f"[prepare] phases={phase_counts} skipped_illegal={skipped_illegal}")
+    elapsed = time.time() - t0
+    print(
+        f"[prepare] done in {elapsed:.1f}s: total={total:,} (train={total - n_val:,}, "
+        f"val={n_val:,}, val_puzzles={val_puzzle_count:,})",
+        flush=True,
+    )
+    print(f"[prepare] phases={phase_counts} skipped_illegal={skipped_illegal}", flush=True)
 
 
 if __name__ == "__main__":

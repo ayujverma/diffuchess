@@ -33,7 +33,7 @@ from torch.utils.data.distributed import DistributedSampler
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from diffuchess.dataset import TrajectoryShardDataset
-from diffuchess.model import ChessTransformer, ModelConfig
+from diffuchess.model import ChessTransformer, ModelConfig, strip_compile_prefix
 from diffuchess.vocab import BLOCK_LEN, MASK_ID, STATE_LEN, VOCAB_SIZE
 
 
@@ -226,6 +226,13 @@ def run_validation(
     return {k: v / max(1, count) for k, v in totals.items()}
 
 
+def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    raw = model.module if isinstance(model, DDP) else model
+    if hasattr(raw, "_orig_mod"):
+        raw = raw._orig_mod
+    return raw
+
+
 def save_checkpoint(
     path: Path,
     model: ChessTransformer,
@@ -235,7 +242,7 @@ def save_checkpoint(
     args: argparse.Namespace,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    raw_model = model.module if isinstance(model, DDP) else model
+    raw_model = _unwrap_model(model)
     torch.save(
         {
             "step": step,
@@ -282,6 +289,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--compile", action="store_true")
     p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--in-memory", action="store_true", help="Load full .npy shards into RAM (fast on 256GB nodes)")
     p.add_argument("--seed", type=int, default=42)
 
     # Checkpointing & logging
@@ -305,8 +313,8 @@ def main() -> None:
 
     train_dir = args.data_dir / "train" if (args.data_dir / "train").exists() else args.data_dir
     val_dir = args.data_dir / "val"
-    train_ds = TrajectoryShardDataset(train_dir)
-    val_ds = TrajectoryShardDataset(val_dir) if val_dir.exists() else None
+    train_ds = TrajectoryShardDataset(train_dir, in_memory=args.in_memory)
+    val_ds = TrajectoryShardDataset(val_dir, in_memory=args.in_memory) if val_dir.exists() else None
 
     n_plies = int(train_ds.meta.get("n_plies", train_ds.seq_len // BLOCK_LEN))
     canonicalized = bool(train_ds.meta.get("canonicalized", True))
@@ -331,7 +339,7 @@ def main() -> None:
 
     model = ChessTransformer(cfg).to(device)
     if ckpt_data is not None:
-        model.load_state_dict(ckpt_data["model"])
+        model.load_state_dict(strip_compile_prefix(ckpt_data["model"]))
         if is_main:
             print(f"[train] loaded weights from {ckpt_to_load}")
 

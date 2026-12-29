@@ -384,7 +384,20 @@ def sample_move(
 
     canon_move, _ = _legal_move_distribution(agg_logits, work_board)
     out_move = mirror_move(canon_move) if flipped else canon_move
-    seq_ids = x[0].tolist()
+
+    # When running parallel consensus, pick a rollout whose A_0 agrees with the
+    # winning move so the reported PV matches `out_move`.
+    best_row = 0
+    if n_samples > 1:
+        canon_id = move_to_id(canon_move)
+        matches = (x[:, STATE_LEN] == canon_id).nonzero(as_tuple=False).flatten()
+        if matches.numel() > 0:
+            row_scores = F.softmax(read_logits[matches, :], dim=-1)[:, canon_id]
+            best_row = int(matches[row_scores.argmax()].item())
+        else:
+            best_row = int(F.softmax(read_logits, dim=-1)[:, canon_id].argmax().item())
+
+    seq_ids = x[best_row].tolist()
     pv = _extract_pv(seq_ids, work_board, cfg.n_plies, flipped)
     if not pv:
         pv = [out_move.uci()]

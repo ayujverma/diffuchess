@@ -23,6 +23,14 @@ import torch.nn.functional as F
 from diffuchess.vocab import BLOCK_LEN, EP_SLOT, VOCAB_SIZE, build_slot_valid_mask
 
 
+def strip_compile_prefix(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Strip `_orig_mod.` added by `torch.compile` so checkpoints load anywhere."""
+    prefix = "_orig_mod."
+    if not any(k.startswith(prefix) for k in state_dict):
+        return state_dict
+    return {k[len(prefix) :] if k.startswith(prefix) else k: v for k, v in state_dict.items()}
+
+
 @dataclass
 class ModelConfig:
     vocab_size: int = VOCAB_SIZE

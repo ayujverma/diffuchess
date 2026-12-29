@@ -30,7 +30,7 @@ def cp_to_wdl_class(cp: float, draw_margin: float = 100.0) -> int:
 class TrajectoryShardDataset(Dataset):
     """Lightweight memmap-backed dataset so multi-million-row shards use minimal RAM."""
 
-    def __init__(self, shard_dir: str | Path, draw_margin: float = 100.0):
+    def __init__(self, shard_dir: str | Path, draw_margin: float = 100.0, in_memory: bool = False):
         self.shard_dir = Path(shard_dir)
         meta_path = self.shard_dir / "meta.json"
         if meta_path.exists():
@@ -39,13 +39,14 @@ class TrajectoryShardDataset(Dataset):
         else:
             self.meta = {}
 
-        self.tokens = np.load(self.shard_dir / "tokens.npy", mmap_mode="r")
+        mmap_mode = None if in_memory else "r"
+        self.tokens = np.load(self.shard_dir / "tokens.npy", mmap_mode=mmap_mode)
         cp_path = self.shard_dir / "cp.npy"
-        self.cp = np.load(cp_path, mmap_mode="r") if cp_path.exists() else None
+        self.cp = np.load(cp_path, mmap_mode=mmap_mode) if cp_path.exists() else None
         gap_path = self.shard_dir / "cp_gap.npy"
-        self.cp_gap = np.load(gap_path, mmap_mode="r") if gap_path.exists() else None
+        self.cp_gap = np.load(gap_path, mmap_mode=mmap_mode) if gap_path.exists() else None
         src_path = self.shard_dir / "source.npy"
-        self.source = np.load(src_path, mmap_mode="r") if src_path.exists() else None
+        self.source = np.load(src_path, mmap_mode=mmap_mode) if src_path.exists() else None
 
         self.draw_margin = draw_margin
         self.seq_len = int(self.tokens.shape[1])

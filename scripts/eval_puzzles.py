@@ -28,7 +28,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from diffuchess.encoding import canonicalize_board, trajectory_legality_stats
-from diffuchess.model import ChessTransformer, ModelConfig
+from diffuchess.model import ChessTransformer, ModelConfig, strip_compile_prefix
 from diffuchess.sampler import sample_move
 
 
@@ -36,7 +36,7 @@ def load_model(ckpt_path: Path, device: torch.device) -> tuple[ChessTransformer,
     data = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ModelConfig.from_dict(data["config"])
     model = ChessTransformer(cfg).to(device)
-    model.load_state_dict(data["model"])
+    model.load_state_dict(strip_compile_prefix(data["model"]))
     model.eval()
     return model, data
 
