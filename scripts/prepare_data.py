@@ -300,6 +300,12 @@ def main() -> None:
         print(f"[prepare] reading puzzles from {args.puzzle_zst} ...", flush=True)
         with val_puzzles_path.open("w", encoding="utf-8") as vf:
             for pid, board, sol_moves, rating, themes in iter_puzzle_rows(args.puzzle_zst):
+                if (
+                    args.max_puzzles > 0
+                    and train_puzzle_count >= args.max_puzzles
+                    and val_puzzle_count >= args.val_puzzles
+                ):
+                    break
                 key = dedup_key(board)
                 if is_val_puzzle(pid):
                     if val_puzzle_count < args.val_puzzles:
