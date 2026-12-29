@@ -22,7 +22,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from diffuchess.model import ChessTransformer, ModelConfig, strip_compile_prefix
+from diffuchess.model import ChessTransformer, ModelConfig, get_best_device, strip_compile_prefix
 from diffuchess.sampler import sample_move
 
 
@@ -76,16 +76,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--n-samples", type=int, default=1)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--step1-readout", action="store_true")
-    p.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    p.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda", "mps"))
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    if args.device == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        device = torch.device(args.device)
+    device = get_best_device() if args.device == "auto" else torch.device(args.device)
 
     model: ChessTransformer | None = None
     board = chess.Board()

@@ -33,7 +33,7 @@ from torch.utils.data.distributed import DistributedSampler
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from diffuchess.dataset import TrajectoryShardDataset
-from diffuchess.model import ChessTransformer, ModelConfig, strip_compile_prefix
+from diffuchess.model import ChessTransformer, ModelConfig, get_best_device, strip_compile_prefix
 from diffuchess.vocab import BLOCK_LEN, MASK_ID, STATE_LEN, VOCAB_SIZE
 
 
@@ -50,8 +50,7 @@ def setup_ddp() -> tuple[bool, int, int, torch.device]:
         else:
             device = torch.device("cpu")
         return True, rank, world_size, device
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return False, 0, 1, device
+    return False, 0, 1, get_best_device()
 
 
 def cleanup_ddp(is_ddp: bool) -> None:

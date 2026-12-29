@@ -31,6 +31,15 @@ def strip_compile_prefix(state_dict: dict[str, torch.Tensor]) -> dict[str, torch
     return {k[len(prefix) :] if k.startswith(prefix) else k: v for k, v in state_dict.items()}
 
 
+def get_best_device() -> torch.device:
+    """Pick CUDA (TACC A100), Apple Silicon MPS (local Mac), or CPU."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
 @dataclass
 class ModelConfig:
     vocab_size: int = VOCAB_SIZE

@@ -33,7 +33,7 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from diffuchess.encoding import canonicalize_board, mirror_move, pack_trajectory
-from diffuchess.model import ChessTransformer, ModelConfig, strip_compile_prefix
+from diffuchess.model import ChessTransformer, ModelConfig, get_best_device, strip_compile_prefix
 from diffuchess.sampler import sample_move
 from diffuchess.vocab import (
     BLOCK_LEN,
@@ -156,7 +156,7 @@ def cmd_denoise(args: argparse.Namespace) -> None:
     import matplotlib.pyplot as plt
     from PIL import Image
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = get_best_device()
     model = load_model(args.checkpoint, device)
     board = chess.Board(args.fen)
     work_board, flipped = canonicalize_board(board) if model.cfg.canonicalized else (board, False)
@@ -232,7 +232,7 @@ def cmd_blunder_doctor(args: argparse.Namespace) -> None:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = get_best_device()
     model = load_model(args.checkpoint, device)
     board = chess.Board(args.fen)
     pv_moves = args.pv.split()

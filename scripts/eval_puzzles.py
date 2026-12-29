@@ -28,7 +28,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from diffuchess.encoding import canonicalize_board, trajectory_legality_stats
-from diffuchess.model import ChessTransformer, ModelConfig, strip_compile_prefix
+from diffuchess.model import ChessTransformer, ModelConfig, get_best_device, strip_compile_prefix
 from diffuchess.sampler import sample_move
 
 
@@ -71,7 +71,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = get_best_device()
     model, ckpt = load_model(args.checkpoint, device)
     n_plies = model.cfg.n_plies
 
