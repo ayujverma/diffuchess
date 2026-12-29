@@ -257,6 +257,17 @@ def sample_move(
             wdl_probs = F.softmax(wdl.float(), dim=-1).mean(dim=0).tolist()
         last_a0_logits = masked_logits[:, 0, :].float().clone()
 
+        # In verifier modes, constrain A_0 predictions to legal moves so the
+        # verifier spends its budget fixing future plies instead of looping on ply 0.
+        if mode in {"verifier_soft", "verifier_hard"}:
+            legal_ids = torch.tensor(
+                [move_to_id(m) for m in work_board.legal_moves], device=device, dtype=torch.long
+            )
+            a0_slice = torch.full_like(masked_logits[:, 0, :], torch.finfo(masked_logits.dtype).min)
+            a0_slice[:, legal_ids] = masked_logits[:, 0, legal_ids]
+            masked_logits = masked_logits.clone()
+            masked_logits[:, 0, :] = a0_slice
+
         if record_trace:
             _, top_dict = _legal_move_distribution(masked_logits[0, 0], work_board)
             a0_history.append(top_dict)
