@@ -41,7 +41,7 @@ python scripts/prepare_data.py \
   --out-dir "$SHARD_DIR" \
   --n-plies 4 \
   --min-depth 16 \
-  --max-evals 10000000 \
-  --max-puzzles 1000000 \
+  --max-evals 25000000 \
+  --max-puzzles 2500000 \
   --val-puzzles 25000 \
-  --val-evals 20000
+  --val-evals 25000

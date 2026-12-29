@@ -52,5 +52,6 @@ torchrun --standalone --nproc_per_node="$NGPUS" scripts/train.py \
   --in-memory \
   --bf16 \
   --compile \
+  --save-every 2000 \
   --max-steps 20000 \
   "${EXTRA_ARGS[@]}"
