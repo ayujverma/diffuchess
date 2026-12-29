@@ -59,7 +59,7 @@ def _eval_move_cpl(
     limit = chess.engine.Limit(depth=depth)
     info_best = judge.analyse(board, limit)
     best_cp = info_best["score"].pov(board.turn).score(mate_score=1000) or 0
-    board_after = board.copy(stack=False)
+    board_after = board.copy(stack=True)
     board_after.push(played)
     info_after = judge.analyse(board_after, limit)
     # After pushing, score from opponent POV is negated to recover our POV.
@@ -89,6 +89,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     rng = np.random.default_rng(args.seed)
+    torch.manual_seed(args.seed)
     device = get_best_device()
     model = load_model(args.checkpoint, device)
     n_plies = model.cfg.n_plies
@@ -103,7 +104,7 @@ def main() -> None:
     if args.judge_engine is not None:
         judge = chess.engine.SimpleEngine.popen_uci(str(args.judge_engine))
 
-    wins = draws = losses = 0
+    wins = draws = losses = unfinished = 0
     opp_matched = 0
     opp_total = 0
     cpl_on_match: list[float] = []
@@ -162,6 +163,8 @@ def main() -> None:
                         opp_mv = legal[int(rng.integers(0, len(legal)))]
                     else:
                         opp_mv = opp_engine.play(board, chess.engine.Limit(depth=args.opp_depth)).move
+                        if opp_mv is None:
+                            break
 
                     if prev_imagined_opp_reply is not None:
                         matched = opp_mv.uci() == prev_imagined_opp_reply
@@ -180,29 +183,36 @@ def main() -> None:
             elif result == "0-1":
                 wins += int(model_color == chess.BLACK)
                 losses += int(model_color == chess.WHITE)
-            else:
+            elif result == "1/2-1/2":
                 draws += 1
+            else:
+                unfinished += 1
     finally:
         if opp_engine is not None:
             opp_engine.quit()
         if judge is not None:
             judge.quit()
 
+    finished = wins + draws + losses
     report = {
         "checkpoint": str(args.checkpoint),
         "opponent": args.opponent,
         "mode": args.mode,
         "games": args.games,
+        "finished_games": finished,
         "wins": wins,
         "draws": draws,
         "losses": losses,
-        "score_rate": (wins + 0.5 * draws) / max(1, args.games),
+        "unfinished": unfinished,
+        "score_rate": (wins + 0.5 * draws) / finished if finished > 0 else None,
         "opp_reply_match_rate": opp_matched / max(1, opp_total),
         "opp_reply_observations": opp_total,
         "ply_move_legal_rate": [v / max(1, total_model_moves) for v in ply_move_legal],
         "ply_state_exact_rate": [v / max(1, total_model_moves) for v in ply_state_exact],
         "avg_cpl_after_match": float(np.mean(cpl_on_match)) if cpl_on_match else None,
+        "n_cpl_match": len(cpl_on_match),
         "avg_cpl_after_deviate": float(np.mean(cpl_on_deviate)) if cpl_on_deviate else None,
+        "n_cpl_deviate": len(cpl_on_deviate),
         "seconds": time.time() - t0,
     }
     print(json.dumps(report, indent=2))

@@ -26,13 +26,16 @@ import sys
 from pathlib import Path
 
 import chess
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.patches as mpatches
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from diffuchess.encoding import canonicalize_board, mirror_move, pack_trajectory
+from diffuchess.encoding import canonicalize_board, encode_state, mirror_move, pack_trajectory
 from diffuchess.model import ChessTransformer, ModelConfig, get_best_device, strip_compile_prefix
 from diffuchess.sampler import sample_move
 from diffuchess.vocab import (
@@ -82,7 +85,7 @@ def _draw_state_tokens(
     arrow: tuple[str, str] | None = None,
     flipped: bool = False,
 ) -> None:
-    """Draw a 67-token board slice; masked squares render as soft indigo tiles."""
+    """Draw a 67-token board slice; masked squares render as cool slate tiles."""
     light = "#eeeed2"
     dark = "#769656"
     mask_bg = "#cbd5e1"
@@ -99,17 +102,19 @@ def _draw_state_tokens(
         else:
             color = light if (file_idx + disp_rank) % 2 == 1 else dark
 
-        ax.add_patch(__import__("matplotlib").patches.Rectangle((file_idx, disp_rank), 1, 1, facecolor=color, edgecolor="none"))
+        ax.add_patch(mpatches.Rectangle((file_idx, disp_rank), 1, 1, facecolor=color, edgecolor="none"))
 
         if tok == MASK_ID:
             ax.text(file_idx + 0.5, disp_rank + 0.5, "?", ha="center", va="center", fontsize=11, color="#475569")
         elif 1 <= tok < len(PIECE_ORDER):
             piece = PIECE_ORDER[tok]
             assert piece is not None
-            sym = UNICODE_PIECES[(piece.piece_type, piece.color)]
-            fg = "#111827" if piece.color == chess.BLACK else "#f8fafc"
+            # Un-mirror piece color to match original board coordinates.
+            disp_color = (not piece.color) if flipped else piece.color
+            sym = UNICODE_PIECES[(piece.piece_type, disp_color)]
+            fg = "#111827" if disp_color == chess.BLACK else "#f8fafc"
             # Render dark outline around white glyphs so they stay readable on light squares.
-            if piece.color == chess.WHITE:
+            if disp_color == chess.WHITE:
                 ax.text(file_idx + 0.5, disp_rank + 0.5, GLYPHS[sym], ha="center", va="center", fontsize=18, color="#111827")
                 ax.text(file_idx + 0.5, disp_rank + 0.5, GLYPHS[sym], ha="center", va="center", fontsize=16, color=fg)
             else:
@@ -151,15 +156,13 @@ def _format_move_tok(tok: int, flipped: bool) -> str:
 
 
 def cmd_denoise(args: argparse.Namespace) -> None:
-    import matplotlib
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from PIL import Image
 
     device = get_best_device()
     model = load_model(args.checkpoint, device)
     board = chess.Board(args.fen)
-    work_board, flipped = canonicalize_board(board) if model.cfg.canonicalized else (board, False)
+    _, flipped = canonicalize_board(board) if model.cfg.canonicalized else (board, False)
 
     res = sample_move(
         model,
@@ -174,6 +177,8 @@ def cmd_denoise(args: argparse.Namespace) -> None:
     n_plies = model.cfg.n_plies
     frames: list[Image.Image] = []
     n_frames = min(len(res.draft_history), len(res.a0_history))
+    if n_frames == 0:
+        raise SystemExit("no frames recorded to visualize (ensure --steps >= 1)")
 
     for step_idx in range(n_frames):
         seq = res.draft_history[step_idx]
@@ -228,8 +233,6 @@ def cmd_denoise(args: argparse.Namespace) -> None:
 
 @torch.no_grad()
 def cmd_blunder_doctor(args: argparse.Namespace) -> None:
-    import matplotlib
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     device = get_best_device()
@@ -238,12 +241,25 @@ def cmd_blunder_doctor(args: argparse.Namespace) -> None:
     pv_moves = args.pv.split()
     packed, flipped = pack_trajectory(board, pv_moves, n_plies=model.cfg.n_plies, canonicalize=model.cfg.canonicalized)
 
-    corrupted = packed.copy().astype(np.int64)
-    blunder_mv = chess.Move.from_uci(args.blunder)
+    try:
+        blunder_mv = chess.Move.from_uci(args.blunder)
+    except ValueError as exc:
+        raise SystemExit(f"invalid UCI blunder move {args.blunder!r}: {exc}") from exc
     if blunder_mv not in board.legal_moves:
         raise SystemExit(f"blunder move {args.blunder} is not legal in {args.fen}")
+
+    work_board, _ = canonicalize_board(board) if model.cfg.canonicalized else (board, False)
     blunder_canon = mirror_move(blunder_mv) if flipped else blunder_mv
+
+    # Avoid leaking the un-blundered PV future: put the blunder in A_0, push it
+    # to construct a consistent S_1, and mask the remaining future A_1..A_{H-1}.
+    corrupted = packed.copy().astype(np.int64)
     corrupted[STATE_LEN] = move_to_id(blunder_canon)
+    if model.cfg.n_plies > 1:
+        after_blunder = work_board.copy(stack=False)
+        after_blunder.push(blunder_canon)
+        corrupted[BLOCK_LEN : BLOCK_LEN + STATE_LEN] = encode_state(after_blunder)
+        corrupted[BLOCK_LEN + MOVE_SLOT :] = MASK_ID
 
     x_in = torch.from_numpy(corrupted).unsqueeze(0).to(device=device, dtype=torch.long)
     t_zero = torch.zeros(1, dtype=torch.float32, device=device)
@@ -251,17 +267,17 @@ def cmd_blunder_doctor(args: argparse.Namespace) -> None:
     masked_logits = model.mask_invalid_logits(logits[:, STATE_LEN:, :], start_pos=STATE_LEN)
     fixed_fut = masked_logits[0].argmax(dim=-1).cpu().numpy()
 
-    work_board, _ = canonicalize_board(board) if model.cfg.canonicalized else (board, False)
-    legal_ids = torch.tensor([move_to_id(m) for m in work_board.legal_moves], device=device)
+    legal = list(work_board.legal_moves)
+    legal_ids = torch.tensor([move_to_id(m) for m in legal], device=device)
     a0_scores = F.softmax(masked_logits[0, 0, legal_ids].float(), dim=-1)
-    best_legal = list(work_board.legal_moves)[int(a0_scores.argmax().item())]
+    best_legal = legal[int(a0_scores.argmax().item())]
     fixed_move_uci = (mirror_move(best_legal) if flipped else best_legal).uci()
 
     fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.8), dpi=140)
     _draw_state_tokens(
         axes[0],
         corrupted[:STATE_LEN].tolist(),
-        f"Input (blunder): {args.blunder}",
+        f"Input (A_0 blunder, rest masked): {args.blunder}",
         arrow=(blunder_canon.uci(), "#dc2626"),
         flipped=flipped,
     )
@@ -272,13 +288,21 @@ def cmd_blunder_doctor(args: argparse.Namespace) -> None:
         arrow=(best_legal.uci(), "#16a34a"),
         flipped=flipped,
     )
+    a0_changed = int(fixed_fut[0]) != int(corrupted[STATE_LEN])
     n_changed = int((fixed_fut != corrupted[STATE_LEN:]).sum())
-    fig.suptitle(f"Blunder Doctor — {n_changed} future tokens revised in 1 pass", fontsize=11, fontweight="bold")
+    fig.suptitle(
+        f"Blunder Doctor (consistent S_1, A_1+ masked) — {n_changed} tokens revised (A_0 changed={a0_changed})",
+        fontsize=10.5,
+        fontweight="bold",
+    )
     fig.tight_layout()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.out)
     plt.close(fig)
-    print(f"[viz] saved {args.out}: blunder={args.blunder} -> repaired={fixed_move_uci} (true={pv_moves[0]})")
+    print(
+        f"[viz] saved {args.out}: blunder={args.blunder} -> repaired={fixed_move_uci} "
+        f"(true={pv_moves[0]}, a0_raw_changed={a0_changed})"
+    )
 
 
 def parse_args() -> argparse.Namespace:

@@ -47,7 +47,7 @@ def plot_training_curves(run_paths: list[Path], out_path: Path) -> None:
 
     ax_loss.set_title("Loss vs. Step")
     ax_loss.set_xlabel("Step")
-    ax_loss.set_ylabel("CE loss")
+    ax_loss.set_ylabel("CE loss (mode-specific)")
     ax_loss.grid(alpha=0.25)
     ax_loss.legend()
 
@@ -103,7 +103,10 @@ def plot_imagination_fidelity(json_paths: list[Path], out_path: Path) -> None:
     fig, (ax_mv, ax_st) = plt.subplots(1, 2, figsize=(10.0, 3.9), dpi=150)
     for p in json_paths:
         r = json.loads(p.read_text(encoding="utf-8"))
-        label = f"{r['mode']}{' (s1)' if r.get('step1_readout') else ''}"
+        label = (
+            f"{r['mode']}{' (s1)' if r.get('step1_readout') else ''}"
+            + (f" x{r['n_samples']}" if r.get("n_samples", 1) > 1 else "")
+        )
         mv = [v * 100.0 for v in r["ply_move_legal_rate"]]
         st = [v * 100.0 for v in r["ply_state_exact_rate"]]
         ax_mv.plot(range(len(mv)), mv, marker="o", label=label)

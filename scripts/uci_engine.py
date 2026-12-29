@@ -6,7 +6,7 @@ Sends the model's legal imagined PV and WDL-derived centipawn estimate via
 `info` lines so you can watch its planned line right inside a desktop GUI.
 
 Example:
-    python3 scripts/uci_engine.py --checkpoint runs/proseco_50m/latest.pt \
+    python3 scripts/uci_engine.py --checkpoint runs/proseco_41m/latest.pt \
         --mode proseco --steps 16 --correction-rounds 2
 """
 
@@ -24,6 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from diffuchess.model import ChessTransformer, ModelConfig, get_best_device, strip_compile_prefix
 from diffuchess.sampler import sample_move
+
+VALID_MODES = ("ar", "plain", "remdm", "r2d", "proseco", "verifier_soft", "verifier_hard")
 
 
 def wdl_to_cp(wdl_probs: list[float]) -> int:
@@ -69,7 +71,7 @@ def parse_position(parts: list[str]) -> chess.Board:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="UCI wrapper for diffuchess.")
     p.add_argument("--checkpoint", type=Path, required=True)
-    p.add_argument("--mode", default="plain")
+    p.add_argument("--mode", default="plain", choices=VALID_MODES)
     p.add_argument("--steps", type=int, default=16)
     p.add_argument("--correction-rounds", type=int, default=2)
     p.add_argument("--remask-frac", type=float, default=0.25)
@@ -103,19 +105,24 @@ def main() -> None:
         if cmd == "uci":
             print(f"id name diffuchess-{args.mode}")
             print("id author ayujverma")
-            print("option name Steps type spin default 16 min 1 max 128")
-            print("option name CorrectionRounds type spin default 2 min 0 max 32")
-            print("option name Samples type spin default 1 min 1 max 64")
+            print(f"option name Steps type spin default {args.steps} min 1 max 128")
+            print(f"option name CorrectionRounds type spin default {args.correction_rounds} min 0 max 32")
+            print(f"option name Samples type spin default {args.n_samples} min 1 max 64")
             print("uciok", flush=True)
         elif cmd == "setoption":
-            if len(parts) >= 5 and parts[1] == "name" and parts[3] == "value":
-                name, val = parts[2], parts[4]
-                if name == "Steps":
-                    args.steps = int(val)
-                elif name == "CorrectionRounds":
-                    args.correction_rounds = int(val)
-                elif name == "Samples":
-                    args.n_samples = int(val)
+            if len(parts) >= 5 and parts[1].lower() == "name" and parts[3].lower() == "value":
+                name, val_str = parts[2].lower(), parts[4]
+                try:
+                    val = int(val_str)
+                except ValueError:
+                    print(f"[uci] bad setoption value for {parts[2]}: {val_str}", file=sys.stderr, flush=True)
+                    continue
+                if name == "steps":
+                    args.steps = max(1, min(128, val))
+                elif name == "correctionrounds":
+                    args.correction_rounds = max(0, min(32, val))
+                elif name == "samples":
+                    args.n_samples = max(1, min(64, val))
         elif cmd == "isready":
             ensure_loaded()
             print("readyok", flush=True)
@@ -143,9 +150,11 @@ def main() -> None:
                 step1_readout=args.step1_readout,
             )
             cp = wdl_to_cp(res.wdl_probs)
-            pv_str = " ".join(res.pv_moves)
-            print(f"info depth {len(res.pv_moves)} score cp {cp} pv {pv_str}", flush=True)
-            print(f"bestmove {res.move.uci()}", flush=True)
+            best_uci = res.move.uci()
+            pv = res.pv_moves if (res.pv_moves and res.pv_moves[0] == best_uci) else [best_uci]
+            pv_str = " ".join(pv)
+            print(f"info depth {len(pv)} score cp {cp} pv {pv_str}", flush=True)
+            print(f"bestmove {best_uci}", flush=True)
         elif cmd == "quit":
             break
 
