@@ -19,7 +19,11 @@ from torch.utils.data import Dataset
 
 
 def cp_to_wdl_class(cp: float, draw_margin: float = 100.0) -> int:
-    """Convert side-to-move centipawn evaluation to WDL class (0=loss, 1=draw, 2=win)."""
+    """Convert side-to-move centipawn eval to WDL class (0=loss, 1=draw, 2=win).
+
+    Boundary values are inclusive for win/loss: cp >= draw_margin -> 2,
+    cp <= -draw_margin -> 0, strictly between -> 1.
+    """
     if cp >= draw_margin:
         return 2
     if cp <= -draw_margin:

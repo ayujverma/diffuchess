@@ -92,6 +92,8 @@ class SwiGLU(nn.Module):
 class TransformerBlock(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
+        if cfg.d_model % cfg.n_heads != 0:
+            raise ValueError(f"d_model ({cfg.d_model}) must be divisible by n_heads ({cfg.n_heads})")
         self.n_heads = cfg.n_heads
         self.head_dim = cfg.d_model // cfg.n_heads
         self.dropout = cfg.dropout
@@ -105,13 +107,12 @@ class TransformerBlock(nn.Module):
         self.mlp = SwiGLU(cfg.d_model, cfg.ffn_dim, dropout=cfg.dropout)
 
         if self.use_adaln:
-            # DiT-style zero-initialized modulation so blocks start as standard residual layers.
+            # DiT-style modulation; zero-initialized in ChessTransformer._init_weights
+            # so blocks start as identity layers (gate1 = gate2 = 0).
             self.adaln = nn.Sequential(
                 nn.SiLU(),
                 nn.Linear(cfg.d_model, 6 * cfg.d_model),
             )
-            nn.init.zeros_(self.adaln[1].weight)
-            nn.init.zeros_(self.adaln[1].bias)
 
     def _attn(self, h: torch.Tensor, is_causal: bool) -> torch.Tensor:
         bsz, seq_len, dim = h.shape
@@ -172,7 +173,9 @@ class ChessTransformer(nn.Module):
         self.norm_out = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         # Lightweight WDL head on the last token of S_0 (sees the full root board
-        # under both causal and bidirectional attention).
+        # under both causal and bidirectional attention). Note: under bidirectional
+        # diffusion training (t < 1), EP_SLOT also attends to partially unmasked
+        # future PV tokens and t_cond, whereas inference reads wdl_probs at s=0 (t=1).
         self.value_head = nn.Linear(cfg.d_model, 3)
 
         pos = torch.arange(cfg.seq_len)

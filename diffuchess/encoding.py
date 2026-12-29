@@ -17,13 +17,16 @@ import numpy as np
 from diffuchess.vocab import (
     BLOCK_LEN,
     CASTLE_OFFSET,
+    CASTLE_SLOT,
     EP_OFFSET,
+    EP_SLOT,
     MOVE_SLOT,
     PIECE_OFFSET,
     PIECE_ORDER,
     PIECE_TO_IDX,
     STATE_LEN,
     TURN_OFFSET,
+    TURN_SLOT,
     id_to_move,
     move_to_id,
 )
@@ -65,18 +68,20 @@ def encode_state(board: chess.Board) -> list[int]:
     for sq, piece in board.piece_map().items():
         tokens[sq] = PIECE_OFFSET + PIECE_TO_IDX[(piece.piece_type, piece.color)]
 
-    tokens[64] = TURN_OFFSET + (0 if board.turn == chess.WHITE else 1)
-    tokens[65] = CASTLE_OFFSET + castling_bitmask(board)
+    tokens[TURN_SLOT] = TURN_OFFSET + (0 if board.turn == chess.WHITE else 1)
+    tokens[CASTLE_SLOT] = CASTLE_OFFSET + castling_bitmask(board)
     ep = 64 if board.ep_square is None else board.ep_square
-    tokens[66] = EP_OFFSET + ep
+    tokens[EP_SLOT] = EP_OFFSET + ep
     return tokens
 
 
 def decode_state(tokens: Sequence[int]) -> chess.Board:
     """Reconstruct a chess.Board from STATE_LEN = 67 token ids.
 
-    Raises ValueError if any token falls outside its slot's valid range (useful
-    for checking raw model outputs before legality/consistency verification).
+    Raises ValueError if any token falls outside its slot's valid vocabulary
+    range. Note: chess-legality consistency is NOT enforced — `set_castling_fen`
+    accepts impossible castling rights (e.g. missing king/rook, which
+    `castling_bitmask()` then reports as 0) and `ep_square` accepts any square.
     """
     if len(tokens) != STATE_LEN:
         raise ValueError(f"expected {STATE_LEN} state tokens, got {len(tokens)}")
@@ -90,14 +95,14 @@ def decode_state(tokens: Sequence[int]) -> chess.Board:
         if piece is not None:
             board.set_piece_at(sq, piece)
 
-    turn_idx = int(tokens[64]) - TURN_OFFSET
+    turn_idx = int(tokens[TURN_SLOT]) - TURN_OFFSET
     if turn_idx not in (0, 1):
-        raise ValueError(f"invalid turn token {tokens[64]}")
+        raise ValueError(f"invalid turn token {tokens[TURN_SLOT]}")
     board.turn = chess.WHITE if turn_idx == 0 else chess.BLACK
 
-    castle_idx = int(tokens[65]) - CASTLE_OFFSET
+    castle_idx = int(tokens[CASTLE_SLOT]) - CASTLE_OFFSET
     if not (0 <= castle_idx < 16):
-        raise ValueError(f"invalid castling token {tokens[65]}")
+        raise ValueError(f"invalid castling token {tokens[CASTLE_SLOT]}")
     fen_castle = ""
     if castle_idx & 1:
         fen_castle += "K"
@@ -109,9 +114,9 @@ def decode_state(tokens: Sequence[int]) -> chess.Board:
         fen_castle += "q"
     board.set_castling_fen(fen_castle or "-")
 
-    ep_idx = int(tokens[66]) - EP_OFFSET
+    ep_idx = int(tokens[EP_SLOT]) - EP_OFFSET
     if not (0 <= ep_idx <= 64):
-        raise ValueError(f"invalid en passant token {tokens[66]}")
+        raise ValueError(f"invalid en passant token {tokens[EP_SLOT]}")
     board.ep_square = None if ep_idx == 64 else ep_idx
     return board
 
@@ -153,7 +158,10 @@ def pack_trajectory(
 
 
 def unpack_trajectory(tokens: Sequence[int], n_plies: int = 4) -> tuple[list[chess.Board], list[chess.Move]]:
-    """Decode a trajectory back into lists of boards and moves (best-effort on noisy drafts)."""
+    """Decode a clean trajectory back into lists of boards and moves.
+
+    Raises ValueError if any state or move slot contains MASK_ID or an out-of-range token.
+    """
     boards: list[chess.Board] = []
     moves: list[chess.Move] = []
     for ply in range(n_plies):
@@ -172,7 +180,12 @@ def trajectory_legality_stats(
 
     `root_board` must match the coordinate frame of `seq_ids` (i.e. already
     canonicalized if the model was trained on mirrored positions).
+    Returns `move_legal` of length `n_plies` and `state_exact` of length
+    `n_plies - 1` (ply 0 root state `S_0` is not checked).
     """
+    needed = n_plies * BLOCK_LEN
+    if len(seq_ids) < needed:
+        raise ValueError(f"expected at least {needed} tokens for {n_plies} plies, got {len(seq_ids)}")
     board = root_board.copy(stack=False)
     move_legal: list[bool] = []
     state_exact: list[bool] = []

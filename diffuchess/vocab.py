@@ -8,7 +8,7 @@ Each ply in a trajectory occupies exactly BLOCK_LEN = 68 tokens:
     slot      67 : UCI move (all syntactically valid chess moves)
 
 Keeping one flat vocabulary makes embedding lookup and [MASK] corruption
-straightforward, while `slot_valid_mask()` lets us restrict output logits
+straightforward, while `build_slot_valid_mask()` lets us restrict output logits
 so the model can never predict a pawn on a move slot or vice versa.
 """
 
