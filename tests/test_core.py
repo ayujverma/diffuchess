@@ -193,3 +193,43 @@ def test_prepare_helpers_and_uci_roundtrip(tmp_path: Path):
     check_board.push_uci("e2e4")
     check_board.push_uci("e7e5")
     assert chess.Move.from_uci(mv_uci) in check_board.legal_moves
+
+
+def test_strip_compile_prefix_and_consensus_pv_match():
+    from diffuchess.model import strip_compile_prefix
+
+    cfg = ModelConfig(d_model=32, n_layers=1, n_heads=4, ffn_dim=64, n_plies=4)
+    model = ChessTransformer(cfg)
+    prefixed = {f"_orig_mod.{k}": v for k, v in model.state_dict().items()}
+    clean = strip_compile_prefix(prefixed)
+    assert not any(k.startswith("_orig_mod.") for k in clean)
+    model.load_state_dict(clean)
+
+    # Parallel consensus PV (if non-empty) should start with the chosen move.
+    model.eval()
+    board = chess.Board()
+    res = sample_move(model, board, mode="plain", steps=3, n_samples=8, temperature=1.0)
+    assert res.move in board.legal_moves
+    assert len(res.pv_moves) >= 1
+    assert res.pv_moves[0] == res.move.uci()
+
+
+def test_chunk_collector_and_dedup_hash():
+    from scripts.prepare_data import _ChunkCollector, dedup_key
+
+    b1 = chess.Board()
+    b2 = chess.Board()
+    b2.halfmove_clock = 5
+    assert dedup_key(b1) == dedup_key(b2)
+    assert isinstance(dedup_key(b1), bytes)
+
+    packed, _ = pack_trajectory(b1, ["e2e4", "e7e5", "g1f3", "b8c6"], n_plies=4)
+    col = _ChunkCollector(seq_len=4 * BLOCK_LEN, chunk_size=2)
+    for i in range(5):
+        col.add(packed, cp=float(i), cp_gap=10.0, src=0)
+    tok, cp, gap, src = col.finalize()
+    assert tok.shape == (5, 4 * BLOCK_LEN)
+    assert cp.tolist() == [0.0, 1.0, 2.0, 3.0, 4.0]
+    assert gap.shape == (5,)
+    assert src.shape == (5,)
+
