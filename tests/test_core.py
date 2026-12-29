@@ -216,7 +216,7 @@ def test_strip_compile_prefix_and_consensus_pv_match():
 
 
 def test_chunk_collector_and_dedup_hash():
-    from scripts.prepare_data import _ChunkCollector, dedup_key
+    from scripts.prepare_data import _ChunkCollector, dedup_key, puzzle_position_keys
 
     b1 = chess.Board()
     b2 = chess.Board()
@@ -224,7 +224,20 @@ def test_chunk_collector_and_dedup_hash():
     assert dedup_key(b1) == dedup_key(b2)
     assert isinstance(dedup_key(b1), bytes)
 
-    packed, _ = pack_trajectory(b1, ["e2e4", "e7e5", "g1f3", "b8c6"], n_plies=4)
+    # Color-mirrored twins should collide when canonicalize=True, and stay distinct otherwise.
+    mirrored = b1.mirror()
+    assert dedup_key(b1, canonicalize=True) == dedup_key(mirrored, canonicalize=True)
+    assert dedup_key(b1, canonicalize=False) != dedup_key(mirrored, canonicalize=False)
+
+    # puzzle_position_keys should include root plus every reachable ply along the solution.
+    sol = ["e2e4", "e7e5", "g1f3", "b8c6"]
+    keys = puzzle_position_keys(b1, sol, canonicalize=True)
+    assert len(keys) == len(sol) + 1
+    after_e4 = b1.copy()
+    after_e4.push_uci("e2e4")
+    assert dedup_key(after_e4, canonicalize=True) in keys
+
+    packed, _ = pack_trajectory(b1, sol, n_plies=4)
     col = _ChunkCollector(seq_len=4 * BLOCK_LEN, chunk_size=2)
     for i in range(5):
         col.add(packed, cp=float(i), cp_gap=10.0, src=0)
@@ -233,4 +246,71 @@ def test_chunk_collector_and_dedup_hash():
     assert cp.tolist() == [0.0, 1.0, 2.0, 3.0, 4.0]
     assert gap.shape == (5,)
     assert src.shape == (5,)
+
+
+def test_prepare_data_blocks_mirrored_and_later_val_puzzle_plies(tmp_path: Path):
+    # Pick a puzzle id that hashes into the deterministic 5% val split.
+    val_pid = next(f"p{i}" for i in range(500) if is_val_puzzle(f"p{i}"))
+    train_pid = next(f"t{i}" for i in range(500) if not is_val_puzzle(f"t{i}"))
+
+    # Root is Black-to-move after the blunder move (e2e4); solver plays e7e5, g1f3, b8c6, f1b5.
+    start = chess.Board()
+    blunder = chess.Move.from_uci("e2e4")
+    pre_blunder_fen = start.fen()
+    after_blunder = start.copy()
+    after_blunder.push(blunder)
+    # Build a clean valid puzzle line starting from after_blunder (Black to move).
+    sol_from_val = ["e7e5", "g1f3", "b8c6", "f1b5"]
+    after_2 = after_blunder.copy()
+    after_2.push_uci("e7e5")
+    after_2.push_uci("g1f3")
+
+    puzzle_csv = tmp_path / "puzzles.csv"
+    # Lichess CSV schema: PuzzleId,FEN,Moves,Rating,RatingDeviation,Popularity,NbPlays,Themes,...
+    # Moves[0] is opponent's blunder pushed onto FEN before the puzzle starts.
+    rows = [
+        f"{val_pid},{pre_blunder_fen},e2e4 {' '.join(sol_from_val)},1500,75,90,100,fork,https://lichess.org/x",
+        # Mirrored twin under a train puzzle ID must be blocked by canonicalized val_puzzle_keys.
+        f"{train_pid},{start.mirror().fen()},e7e5 e2e4 g8f6 b1c3 f8b4,1500,75,90,100,fork,https://lichess.org/y",
+    ]
+    puzzle_csv.write_text("PuzzleId,FEN,Moves,Rating,RatingDeviation,Popularity,NbPlays,Themes,GameUrl\n" + "\n".join(rows) + "\n")
+
+    eval_jsonl = tmp_path / "evals.jsonl"
+    kept_board = chess.Board("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1")
+    eval_rows = [
+        # Later ply of the val puzzle must be blocked.
+        {"fen": after_2.fen(), "evals": [{"depth": 20, "pvs": [{"cp": 30, "line": "b8c6 f1b5 a7a6 b5a4"}]}]},
+        # Unrelated position must be kept.
+        {"fen": kept_board.fen(), "evals": [{"depth": 20, "pvs": [{"cp": -20, "line": "d7d5 c2c4 e7e6 g1f3"}]}]},
+    ]
+    eval_jsonl.write_text("\n".join(json.dumps(r) for r in eval_rows) + "\n")
+
+    out_dir = tmp_path / "shards"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/prepare_data.py",
+            "--puzzle-zst",
+            str(puzzle_csv),
+            "--eval-zst",
+            str(eval_jsonl),
+            "--out-dir",
+            str(out_dir),
+            "--max-puzzles",
+            "10",
+            "--max-evals",
+            "10",
+            "--val-puzzles",
+            "10",
+            "--val-evals",
+            "0",
+        ],
+        check=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    meta = json.loads((out_dir / "train" / "meta.json").read_text())
+    assert meta["val_puzzles_count"] == 1
+    assert meta["train_puzzles_total"] == 0
+    assert meta["eval_positions_total"] == 1
+
 

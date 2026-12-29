@@ -35,7 +35,7 @@ import zstandard as zstd
 # Allow running directly as `python scripts/prepare_data.py`.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from diffuchess.encoding import pack_trajectory
+from diffuchess.encoding import canonicalize_board, pack_trajectory
 from diffuchess.vocab import BLOCK_LEN
 
 MATE_CP = 1000.0
@@ -74,11 +74,32 @@ def board_phase(board: chess.Board) -> str:
     return "middlegame"
 
 
-def dedup_key(board: chess.Board) -> bytes:
-    """8-byte hash of board FEN ignoring clocks so dedup stays compact at 50M rows."""
-    parts = board.fen().split(" ")
+def dedup_key(board: chess.Board, canonicalize: bool = True) -> bytes:
+    """8-byte hash of board FEN ignoring clocks so dedup stays compact at 50M rows.
+
+    When canonicalize=True, mirror Black-to-move positions first so color-mirrored
+    twins map to the same key as the model's White-to-move training frame.
+    """
+    target = canonicalize_board(board)[0] if canonicalize else board
+    parts = target.fen().split(" ")
     core = " ".join(parts[:4]).encode("ascii")
     return hashlib.blake2b(core, digest_size=8).digest()
+
+
+def puzzle_position_keys(board: chess.Board, sol_moves: list[str], canonicalize: bool = True) -> list[bytes]:
+    """Return dedup keys for a puzzle's root board plus every ply along its solution."""
+    cur = board.copy(stack=False)
+    keys = [dedup_key(cur, canonicalize=canonicalize)]
+    for uci in sol_moves:
+        try:
+            mv = chess.Move.from_uci(uci)
+        except ValueError:
+            break
+        if mv not in cur.legal_moves:
+            break
+        cur.push(mv)
+        keys.append(dedup_key(cur, canonicalize=canonicalize))
+    return keys
 
 
 def is_val_puzzle(puzzle_id: str, val_fraction_bps: int = 500) -> bool:
@@ -306,10 +327,15 @@ def main() -> None:
                     and val_puzzle_count >= args.val_puzzles
                 ):
                     break
-                key = dedup_key(board)
+                key = dedup_key(board, canonicalize=canonicalize)
                 if is_val_puzzle(pid):
                     if val_puzzle_count < args.val_puzzles:
-                        val_puzzle_keys.add(key)
+                        ply_keys = puzzle_position_keys(board, sol_moves, canonicalize=canonicalize)
+                        # In single-pass streaming, skip a val candidate if an earlier train
+                        # puzzle already claimed any position along its solution line.
+                        if any(k in seen for k in ply_keys):
+                            continue
+                        val_puzzle_keys.update(ply_keys)
                         vf.write(
                             json.dumps(
                                 {
@@ -327,7 +353,7 @@ def main() -> None:
 
                 if args.max_puzzles > 0 and train_puzzle_count >= args.max_puzzles:
                     continue
-                if len(sol_moves) < args.n_plies or key in seen:
+                if len(sol_moves) < args.n_plies or key in seen or key in val_puzzle_keys:
                     continue
                 try:
                     packed, _ = pack_trajectory(board, sol_moves, n_plies=args.n_plies, canonicalize=canonicalize)
@@ -354,7 +380,7 @@ def main() -> None:
         for board, pv_moves, cp_white, cp_gap, phase in iter_eval_rows(
             args.eval_zst, min_depth=args.min_depth, n_plies=args.n_plies, max_rows=args.max_evals
         ):
-            key = dedup_key(board)
+            key = dedup_key(board, canonicalize=canonicalize)
             if key in seen or key in val_puzzle_keys:
                 continue
             try:
