@@ -4,7 +4,7 @@
 #SBATCH -p gpu-a100
 #SBATCH -N 1
 #SBATCH -n 1
-#SBATCH -t 12:00:00
+#SBATCH -t 08:00:00
 #SBATCH -o logs/%x-%j.out
 #SBATCH -e logs/%x-%j.err
 
@@ -12,10 +12,11 @@
 # 3x A100-PCIE-40GB, 256 GB RAM (--in-memory avoids BeeGFS random reads).
 # Global batch = 3 * 256 * 2 = 1,536 (~418k tok/step).
 # 16,300 steps ~= 25M positions (~6.8B tokens) ~= 1 epoch of a 25M shard.
+# Est. runtime: ~3-4h for 20k mdm/ar steps, ~1.5-2h for 5k proseco steps (8h walltime = ~2x pad).
 #
 # Usage:
 #   sbatch slurm/train_89m.sbatch mdm
-#   sbatch slurm/train_89m.sbatch proseco $SCRATCH/diffuchess/runs/mdm_89m_<timestamp>/latest.pt
+#   sbatch slurm/train_89m.sbatch proseco $SCRATCH/diffuchess/runs/mdm_89m_<timestamp>_<jobid>/latest.pt
 set -euo pipefail
 
 MODE="${1:-mdm}"
@@ -26,7 +27,7 @@ mkdir -p logs
 REPO_DIR="${SLURM_SUBMIT_DIR:-$PWD}"
 VENV_PATH="${VENV_PATH:-$WORK/venvs/diffuchess}"
 DATA_DIR="${DATA_DIR:-$SCRATCH/diffuchess/data/shards/v1}"
-OUT_DIR="${OUT_DIR:-$SCRATCH/diffuchess/runs/${MODE}_89m_$(date +%Y%m%d_%H%M%S)}"
+OUT_DIR="${OUT_DIR:-$SCRATCH/diffuchess/runs/${MODE}_89m_$(date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}}"
 
 source "$VENV_PATH/bin/activate"
 cd "$REPO_DIR"

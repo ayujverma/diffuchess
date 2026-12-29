@@ -20,10 +20,17 @@ STOCKFISH="${STOCKFISH:-stockfish}"
 OPP_ELO="${OPP_ELO:-1700}"
 ROUNDS="${ROUNDS:-100}"  # 2 games per round (alternating colors)
 
-mkdir -p logs results
 REPO_DIR="${SLURM_SUBMIT_DIR:-$PWD}"
 VENV_PATH="${VENV_PATH:-$WORK/venvs/diffuchess}"
 
+DEFAULT_TAG="$(basename "$(dirname "$CKPT")")"
+if [[ -z "$DEFAULT_TAG" || "$DEFAULT_TAG" == "." || "$DEFAULT_TAG" == "/" ]]; then
+  DEFAULT_TAG="$(basename "$CKPT" .pt)_${SLURM_JOB_ID:-local}"
+fi
+RUN_TAG="${RUN_TAG:-$DEFAULT_TAG}"
+OUT_DIR="${OUT_DIR:-$REPO_DIR/results/${RUN_TAG}}"
+
+mkdir -p logs "$OUT_DIR"
 source "$VENV_PATH/bin/activate"
 cd "$REPO_DIR"
 
@@ -36,9 +43,9 @@ EOF
 chmod +x "$WRAPPER"
 
 "$FASTCHESS" \
-  -engine cmd="$WRAPPER" name="diffuchess-${MODE}" \
+  -engine cmd="$WRAPPER" name="diffuchess-${RUN_TAG}-${MODE}" \
   -engine cmd="$STOCKFISH" name="sf-${OPP_ELO}" option.UCI_LimitStrength=true option.UCI_Elo="$OPP_ELO" \
   -each tc=10+0.1 \
   -rounds "$ROUNDS" \
   -concurrency 1 \
-  -pgnout "results/match_${MODE}_vs_sf${OPP_ELO}.pgn"
+  -pgnout "$OUT_DIR/match_${MODE}_vs_sf${OPP_ELO}.pgn"
