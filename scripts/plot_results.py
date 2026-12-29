@@ -41,8 +41,9 @@ def plot_training_curves(run_paths: list[Path], out_path: Path) -> None:
         steps = [r["step"] for r in use_rows]
         losses = [r.get("mdm_ce", r.get("ce", r.get("total", 0.0))) for r in use_rows]
         accs = [r.get("a0_acc", 0.0) for r in use_rows]
-        ax_loss.plot(steps, losses, label=label, lw=2.0)
-        ax_acc.plot(steps, accs, label=label, lw=2.0)
+        marker = "o" if len(steps) <= 5 else None
+        ax_loss.plot(steps, losses, label=label, lw=2.0, marker=marker)
+        ax_acc.plot(steps, accs, label=label, lw=2.0, marker=marker)
 
     ax_loss.set_title("Loss vs. Step")
     ax_loss.set_xlabel("Step")
