@@ -513,3 +513,105 @@ def test_proseco_backward_finite_nonzero_grads():
     grads = [p.grad for p in model.parameters() if p.grad is not None]
     assert grads and all(torch.isfinite(g).all() for g in grads)
     assert any(g.abs().sum().item() > 0 for g in grads)
+
+
+def test_v2_causal_a0_masking_and_wdl_t_min():
+    torch.manual_seed(0)
+    cfg = ModelConfig(d_model=32, n_layers=1, n_heads=4, ffn_dim=64, n_plies=4)
+    model = ChessTransformer(cfg)
+    board = chess.Board()
+    packed, _ = pack_trajectory(board, ["e2e4", "e7e5", "g1f3", "b8c6"], n_plies=4)
+    batch = torch.from_numpy(np.stack([packed] * 4, axis=0)).long()
+    wdl = torch.tensor([2, 1, 0, 2], dtype=torch.long)
+
+    # Intercept tokens passed into model.forward to verify causal_a0 invariant.
+    seen_inputs: list[torch.Tensor] = []
+    orig_forward = model.forward
+
+    def _spy(tokens, t=None, is_causal=False):
+        seen_inputs.append(tokens.detach().clone())
+        return orig_forward(tokens, t=t, is_causal=is_causal)
+
+    model.forward = _spy  # type: ignore[method-assign]
+    loss, metrics = compute_batch_loss(
+        model,
+        batch,
+        wdl,
+        mode="mdm",
+        lambda_schedule="linear",
+        a0_weight=24.0,
+        move_weight=6.0,
+        wdl_weight=0.2,
+        proseco_weight=1.0,
+        proseco_temp=1.0,
+        mask_strategy="causal_a0",
+        full_mask_prob=0.5,
+        wdl_t_min=0.99,
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    z_t = seen_inputs[-1]
+    a0_masked = z_t[:, STATE_LEN] == MASK_ID
+    assert a0_masked.any()
+    assert (z_t[a0_masked, STATE_LEN + 1 :] == MASK_ID).all()
+    assert "a0_acc_full" in metrics
+
+    # With full_mask_prob=1.0 and wdl_t_min=0.99, every row is fully masked and wdl_ce is logged.
+    loss_full, m_full = compute_batch_loss(
+        model,
+        batch,
+        wdl,
+        mode="mdm",
+        lambda_schedule="linear",
+        a0_weight=24.0,
+        move_weight=6.0,
+        wdl_weight=0.2,
+        proseco_weight=1.0,
+        proseco_temp=1.0,
+        mask_strategy="causal_a0",
+        full_mask_prob=1.0,
+        wdl_t_min=0.99,
+    )
+    assert torch.isfinite(loss_full)
+    assert "wdl_ce" in m_full and "a0_acc_full" in m_full
+    assert (seen_inputs[-1][:, STATE_LEN:] == MASK_ID).all()
+
+    # With wdl_t_min=2.0 (unreachable), wdl_ce is omitted without breaking backward.
+    model.zero_grad()
+    loss_nowdl, m_nowdl = compute_batch_loss(
+        model,
+        batch,
+        wdl,
+        mode="mdm",
+        lambda_schedule="linear",
+        a0_weight=24.0,
+        move_weight=6.0,
+        wdl_weight=0.2,
+        proseco_weight=1.0,
+        proseco_temp=1.0,
+        mask_strategy="causal_a0",
+        wdl_t_min=2.0,
+    )
+    assert "wdl_ce" not in m_nowdl
+    loss_nowdl.backward()
+
+
+def test_v2_move_first_and_remdm_reveal_conf():
+    torch.manual_seed(0)
+    cfg = ModelConfig(d_model=32, n_layers=1, n_heads=4, ffn_dim=64, n_plies=4)
+    model = ChessTransformer(cfg)
+    model.eval()
+    board = chess.Board()
+
+    # move_first must commit A_0 on step 0 (already unmasked in draft_history[0]).
+    res_mf = sample_move(model, board, mode="plain", steps=4, move_first=True, record_trace=True)
+    assert res_mf.move in board.legal_moves
+    assert res_mf.draft_history[0][STATE_LEN] != MASK_ID
+    assert id_to_move(res_mf.draft_history[0][STATE_LEN]) in board.legal_moves
+
+    # remdm with remask_by="reveal_conf" must return a legal move and reject bad values.
+    res_rc = sample_move(model, board, mode="remdm", steps=4, remask_frac=0.3, remask_by="reveal_conf")
+    assert res_rc.move in board.legal_moves
+    with pytest.raises(ValueError, match="remask_by"):
+        sample_move(model, board, mode="remdm", steps=2, remask_by="bad")
+
