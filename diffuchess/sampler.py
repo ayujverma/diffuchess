@@ -230,6 +230,8 @@ def sample_move(
     temperature: float = 0.0,
     step1_readout: bool = False,
     record_trace: bool = False,
+    remask_by: str = "logits",
+    move_first: bool = False,
 ) -> SampleResult:
     """Pick a move for `board` using the requested decoding/correction mode.
 
@@ -238,6 +240,11 @@ def sample_move(
     for diverse rollouts when `n_samples > 1` (if left at 0.0, defaults to 0.7).
 
     Note:
+      - `remask_by="reveal_conf"` ranks ReMDM drops by the confidence each
+        token had when originally unmasked (avoiding untrained unmasked logits
+        in pure MDM checkpoints).
+      - `move_first=True` commits A_0 on step 0 from clean S_0 before static
+        squares in S_1..S_3 lock in.
       - `record_trace=True` records `a0_history` and `draft_history` for batch
         index 0 only (even when `n_samples > 1` selects a different `best_row`).
       - `step1_readout=True` reads `move` from the first denoising pass logits;
@@ -258,6 +265,8 @@ def sample_move(
     valid_modes = {"plain", "remdm", "r2d", "proseco", "verifier_soft", "verifier_hard"}
     if mode not in valid_modes:
         raise ValueError(f"unknown sampler mode {mode!r}; expected one of {sorted(valid_modes | {'ar'})}")
+    if remask_by not in {"logits", "reveal_conf"}:
+        raise ValueError(f"unknown remask_by {remask_by!r}; expected 'logits' or 'reveal_conf'")
     if steps <= 0:
         raise ValueError(f"steps must be >= 1, got {steps}")
 
@@ -279,6 +288,8 @@ def sample_move(
     last_a0_logits: torch.Tensor | None = None
     last_masked_a0_logits: torch.Tensor | None = None
     has_masked_a0 = torch.zeros(n_samples, dtype=torch.bool, device=device)
+    # Confidence each revealed token had at the exact step it was unmasked.
+    reveal_conf = torch.full((n_samples, fut_len), 2.0, dtype=torch.float32, device=device)
     wdl_probs: list[float] = []
     total_verifier_remasks = 0
 
@@ -300,9 +311,9 @@ def sample_move(
             last_masked_a0_logits[a0_is_masked] = a0_cur[a0_is_masked]
             has_masked_a0 |= a0_is_masked
 
-        # In verifier modes, constrain A_0 predictions to legal moves so the
-        # verifier spends its budget fixing future plies instead of looping on ply 0.
-        if mode in {"verifier_soft", "verifier_hard"}:
+        # In verifier modes (or when move_first commits A_0 on step 0), constrain A_0
+        # predictions to legal moves instead of spending budget on illegal ply-0 guesses.
+        if mode in {"verifier_soft", "verifier_hard"} or (move_first and s == 0):
             masked_logits[:, 0, :] = _mask_a0_to_legal(masked_logits[:, 0, :], legal_ids)
 
         if record_trace:
@@ -326,8 +337,12 @@ def sample_move(
             n_reveal = n_rem if rem_steps <= 1 else max(1, (n_rem + rem_steps - 1) // rem_steps)
             c_b = conf[b].clone()
             c_b[~m_mask] = -1.0
+            if move_first and s == 0 and m_mask[0]:
+                # Force A_0 to be revealed first from clean S_0 before static squares lock in.
+                c_b[0] = 2.0
             reveal_idx = torch.topk(c_b, k=min(n_reveal, n_rem)).indices
             new_fut[b, reveal_idx] = pred[b, reveal_idx]
+            reveal_conf[b, reveal_idx] = conf[b, reveal_idx].float()
 
         # ReMDM-style confidence remasking of previously revealed tokens mid-trajectory.
         if mode == "remdm" and s < steps - 1 and remask_frac > 0.0:
@@ -336,12 +351,17 @@ def sample_move(
                 n_rev = int(rev_b.sum().item())
                 n_drop = min(n_rev, int(n_rev * remask_frac * (1.0 - (s + 1) / steps)))
                 if n_drop > 0:
-                    # Re-score confidence of previously revealed tokens using current logits.
-                    cur_probs = F.softmax(masked_logits[b].float(), dim=-1)
-                    tok_conf = cur_probs.gather(-1, new_fut[b].unsqueeze(-1)).squeeze(-1)
+                    if remask_by == "reveal_conf":
+                        # Rank by confidence recorded while the slot was still [MASK].
+                        tok_conf = reveal_conf[b].clone()
+                    else:
+                        # Re-score confidence of previously revealed tokens using current logits.
+                        cur_probs = F.softmax(masked_logits[b].float(), dim=-1)
+                        tok_conf = cur_probs.gather(-1, new_fut[b].unsqueeze(-1)).squeeze(-1)
                     tok_conf[~rev_b] = 2.0
                     drop_idx = torch.topk(tok_conf, k=n_drop, largest=False).indices
                     new_fut[b, drop_idx] = MASK_ID
+                    reveal_conf[b, drop_idx] = 2.0
 
         x[:, STATE_LEN:] = new_fut
 

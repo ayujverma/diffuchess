@@ -63,6 +63,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--steps", type=int, default=16)
     p.add_argument("--correction-rounds", type=int, default=2)
     p.add_argument("--remask-frac", type=float, default=0.25)
+    p.add_argument("--remask-by", choices=("logits", "reveal_conf"), default="logits")
+    p.add_argument("--move-first", action="store_true", help="Commit A_0 on step 0 before denoising future squares")
     p.add_argument("--n-samples", type=int, default=1)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--step1-readout", action="store_true")
@@ -120,6 +122,8 @@ def main() -> None:
                     n_samples=args.n_samples,
                     temperature=args.temperature,
                     step1_readout=args.step1_readout,
+                    remask_by=args.remask_by,
+                    move_first=args.move_first,
                 )
                 if i == 0:
                     verifier_fixes += res.verifier_remasks
@@ -159,6 +163,8 @@ def main() -> None:
         "steps": args.steps,
         "correction_rounds": args.correction_rounds,
         "remask_frac": args.remask_frac,
+        "remask_by": args.remask_by,
+        "move_first": args.move_first,
         "n_samples": args.n_samples,
         "temperature": args.temperature,
         "step1_readout": args.step1_readout,
