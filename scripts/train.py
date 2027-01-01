@@ -106,8 +106,17 @@ def compute_batch_loss(
     proseco_weight: float,
     proseco_temp: float,
     pass1_backward_fn: Callable[[torch.Tensor], None] | None = None,
+    mask_strategy: str = "independent",
+    full_mask_prob: float = 0.0,
+    wdl_t_min: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute training loss for one batch under mode in {'ar', 'mdm', 'proseco'}.
+
+    When `mask_strategy='causal_a0'`, any row whose root move A_0 is masked also
+    masks all future tokens S_1..A_{H-1} so the model cannot cheat by reading
+    A_0 backwards from leaked S_1 squares. `full_mask_prob` forces t=1.0 on a
+    fraction of rows, and `wdl_t_min` restricts auxiliary WDL loss to rows with
+    t >= wdl_t_min (avoiding bidirectional future peeking at low t).
 
     When `pass1_backward_fn` is provided in `proseco` mode, Pass 1's loss
     (including auxiliary WDL loss) is passed to `pass1_backward_fn` before
@@ -145,11 +154,27 @@ def compute_batch_loss(
         metrics = {"ce": float(main_loss.detach()), "a0_acc": float(a0_acc.detach())}
     else:
         t = torch.rand(bsz, device=device).clamp(min=1e-3, max=1.0)
+        if full_mask_prob > 0.0:
+            force_full = torch.rand(bsz, device=device) < full_mask_prob
+            if force_full.any():
+                t = torch.where(force_full, torch.ones_like(t), t)
         is_masked = torch.rand((bsz, fut_len), device=device) < t.unsqueeze(1)
+        if full_mask_prob > 0.0:
+            is_masked[t >= 1.0, :] = True
+        if mask_strategy == "causal_a0":
+            # Whenever A_0 is masked, hide S_1..A_{H-1} too so A_0 gradients
+            # always train pure chess planning P(A_0 | S_0), not spot-the-difference.
+            a0_masked_rows = is_masked[:, 0]
+            if a0_masked_rows.any():
+                is_masked[a0_masked_rows, 1:] = True
+        elif mask_strategy != "independent":
+            raise ValueError(f"unknown mask_strategy {mask_strategy!r}")
         # Guarantee at least one masked token per sequence so CE never divides by 0.
         empty_rows = ~is_masked.any(dim=1)
         if empty_rows.any():
             is_masked[empty_rows, 0] = True
+            if mask_strategy == "causal_a0":
+                is_masked[empty_rows, 1:] = True
 
         z_t = tokens.clone()
         z_t[:, STATE_LEN:][is_masked] = MASK_ID
@@ -177,17 +202,34 @@ def compute_batch_loss(
 
             metrics: dict[str, float] = {"mdm_ce": float(mdm_loss.detach())}
             # Greedy token match over all valid move-slot tokens (not restricted to legal_moves).
-            # Skip logging a0_acc when no sequence in the batch masked A_0 so averages stay unbiased.
+            # Skip logging when no row matches the mask so averages stay unbiased.
             a0_mask = is_masked[:, 0]
             if a0_mask.any():
                 a0_acc = (pred_1[a0_mask, 0, :].argmax(dim=-1) == targets[a0_mask, 0]).float().mean()
                 metrics["a0_acc"] = float(a0_acc.detach())
+            # Honest apples-to-apples metric vs AR: A_0 accuracy when S_1..A_{H-1} are ALL masked.
+            full_fut_mask = is_masked.all(dim=1)
+            if full_fut_mask.any():
+                a0_acc_full = (
+                    pred_1[full_fut_mask, 0, :].argmax(dim=-1) == targets[full_fut_mask, 0]
+                ).float().mean()
+                metrics["a0_acc_full"] = float(a0_acc_full.detach())
 
             pass1_loss = mdm_loss
             if has_wdl:
-                wdl_loss = F.cross_entropy(wdl_logits.float(), wdl_targets, ignore_index=-100)
-                pass1_loss = pass1_loss + wdl_weight * wdl_loss
-                metrics["wdl_ce"] = float(wdl_loss.detach())
+                if wdl_t_min > 0.0:
+                    wdl_eligible = (t >= wdl_t_min) & (wdl_targets != -100)
+                    if wdl_eligible.any():
+                        wdl_loss = F.cross_entropy(wdl_logits[wdl_eligible].float(), wdl_targets[wdl_eligible])
+                        pass1_loss = pass1_loss + wdl_weight * wdl_loss
+                        metrics["wdl_ce"] = float(wdl_loss.detach())
+                    else:
+                        # Keep value_head connected for DDP when no row in this micro-batch qualifies.
+                        pass1_loss = pass1_loss + 0.0 * wdl_logits.float().sum()
+                else:
+                    wdl_loss = F.cross_entropy(wdl_logits.float(), wdl_targets, ignore_index=-100)
+                    pass1_loss = pass1_loss + wdl_weight * wdl_loss
+                    metrics["wdl_ce"] = float(wdl_loss.detach())
 
             if mode == "proseco":
                 # Pass 2: sample replacements from Pass 1 (detached) on masked slots,
@@ -277,6 +319,9 @@ def run_validation(
                     wdl_weight=args.wdl_weight,
                     proseco_weight=args.proseco_weight,
                     proseco_temp=args.proseco_temp,
+                    mask_strategy=args.mask_strategy,
+                    full_mask_prob=args.full_mask_prob,
+                    wdl_t_min=args.wdl_t_min,
                 )
             for k, v in metrics.items():
                 totals[k] = totals.get(k, 0.0) + v
@@ -327,6 +372,9 @@ def parse_args() -> argparse.Namespace:
 
     # Loss & diffusion options
     p.add_argument("--lambda-schedule", choices=("uniform", "linear", "reciprocal"), default="linear")
+    p.add_argument("--mask-strategy", choices=("independent", "causal_a0"), default="independent", help="causal_a0 hides S_1..A_{H-1} whenever A_0 is masked")
+    p.add_argument("--full-mask-prob", type=float, default=0.0, help="Fraction of MDM rows forced to t=1.0 (full future masked)")
+    p.add_argument("--wdl-t-min", type=float, default=0.0, help="Only apply WDL loss on MDM rows with t >= wdl_t_min")
     p.add_argument("--a0-weight", type=float, default=1.0, help="Relative weight on root move A_0 (overrides move-weight at slot 0)")
     p.add_argument("--move-weight", type=float, default=1.0, help="Relative weight on all move tokens A_0..A_{H-1}")
     p.add_argument("--wdl-weight", type=float, default=0.2, help="Aux WDL head loss weight (0 disables)")
@@ -517,6 +565,9 @@ def main() -> None:
                         proseco_weight=args.proseco_weight,
                         proseco_temp=args.proseco_temp,
                         pass1_backward_fn=_pass1_bwd if args.mode == "proseco" else None,
+                        mask_strategy=args.mask_strategy,
+                        full_mask_prob=args.full_mask_prob,
+                        wdl_t_min=args.wdl_t_min,
                     )
                     (loss / args.grad_accum).backward()
             for k, v in m.items():
